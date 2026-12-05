@@ -1,4 +1,5 @@
-// Regenerates the README screenshots in docs/ at twice the CSS pixel size (so they stay sharp on high-density screens).
+// Regenerates the screenshots in docs/ (shown in the README and the specification) at twice the CSS pixel size, so they
+// stay sharp on high-density screens.
 //
 //   node tools/screenshots.mjs            # all of them
 //   node tools/screenshots.mjs trades     # only the ones whose name contains "trades"

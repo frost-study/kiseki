@@ -1,4 +1,4 @@
-// Runs tools/compare/index.html in headless Chrome and prints the results as Markdown tables (the ones in the README):
+// Runs tools/compare/index.html in headless Chrome and prints the results as Markdown tables (the ones in docs/specification.md):
 // Kiseki next to other open-source chart libraries, on the same data and the same steps.
 //
 //   node tools/compare.mjs           # up to 1 million points

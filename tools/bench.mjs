@@ -1,4 +1,4 @@
-// Runs bench.html in headless Chrome and prints the results as a Markdown table (the one in the README).
+// Runs bench.html in headless Chrome and prints the results as a Markdown table (the one in docs/specification.md).
 //
 //   node tools/bench.mjs           # the full set, up to 10 million ticks
 //   node tools/bench.mjs quick     # up to 1 million
