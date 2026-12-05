@@ -11,7 +11,7 @@
  * Auto-saving is paused while it runs, so saved settings are left untouched.
  * The chart is left in a scrambled state; reload the page when done.
  */
-import { BarData, TIMEFRAMES, drawingTools, indicators, seriesTypes } from '../src/index.js';
+import { BarData, ReplayPlayer, TIMEFRAMES, drawingTools, indicators, seriesTypes } from '../src/index.js';
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -212,7 +212,7 @@ export async function run({ steps = 300, seed = 1, log = false } = {}) {
       else if (kind === 4) tm.visible = !tm.visible;
       else if (kind === 5) tm.setOptions({ labels: rand() < 0.7, connectors: rand() < 0.7, openLine: rand() < 0.7, autoscale: rand() < 0.7 });
       else if (kind === 6 && tm.items.length) tm.reveal(pick(tm.items), rand() < 0.5);
-      else if (rand() < 0.5) chart.addPriceLine({ price: price(), title: pick(['', 'Avg cost']), color: pick([null, 2, 'up', '#336699']), autoscale: rand() < 0.3 });
+      else if (rand() < 0.5) chart.addPriceLine({ price: price(), title: pick(['', 'Avg cost']), color: pick([null, 2, 'up', '#336699']), autoscale: rand() < 0.3, draggable: rand() < 0.3 });
       else chart.removePriceLine(rand() < 0.5 ? pick(chart.priceLines) ?? null : null);
       // point somewhere, preferably at a marker, and click
       chart.renderNow();
@@ -230,9 +230,100 @@ export async function run({ steps = 300, seed = 1, log = false } = {}) {
       }
       return 'round trip';
     },
+    history() {
+      // Older bars in front: some that fit, some that overlap the data or are not older at all.
+      const d = chart.data;
+      const first = d.length ? d.time[0] : 1_700_000_000_000;
+      const step = pick([60_000, 1000, 86_400_000]);
+      const count = pick([0, 1, 5, 300]);
+      const start = first - count * step + pick([0, 0, step * 2, -step * 10]);
+      const older = new BarData();
+      for (let i = 0; i < count; i++) {
+        const p = between(1, 200);
+        older.push(start + i * step, p, p * 1.01, p * 0.99, p, pick([0, 10]));
+      }
+      const before = d.length;
+      const added = chart.prepend(rand() < 0.8 ? older : pick([[], null, [{ time: first - 5, open: 1, high: 2, low: 1, close: 2 }]]));
+      if (chart.data.length !== before + added) problems.push(`prepend said ${added} but the data grew by ${chart.data.length - before}`);
+      // The added bars and the seam with the bars that were there (those may be a scrambled set of this test's own).
+      for (let i = 1; i < Math.min(chart.data.length, added + 1); i++) {
+        if (!(chart.data.time[i] > chart.data.time[i - 1])) {
+          problems.push(`times are not ascending after prepend at ${i}`);
+          break;
+        }
+      }
+      return `history +${added}`;
+    },
+    compare() {
+      const list = chart.indicators.filter((i) => i.def.id === 'compare');
+      const other = () => {
+        const d = chart.data;
+        const out = new BarData();
+        const n = pick([0, 1, 50, d.length]);
+        for (let i = 0; i < n; i++) out.push((d.length ? d.time[Math.floor((i * d.length) / n)] : i) + pick([0, 0, 1]), 1, 1, 1, between(-5, 500) * pick([1, 1, 1, 0]), 0);
+        return out;
+      };
+      const kind = Math.floor(rand() * 4);
+      if (kind === 0 || !list.length) {
+        if (list.length >= 3) chart.removeIndicator(pick(list));
+        else chart.addComparison(other(), { name: pick(['', 'B', 'A long name for a comparison']), color: pick([undefined, 3, 'accent']), precision: pick([0, 2, 5]) });
+      } else if (kind === 1) chart.updateComparison(pick(list), other());
+      else if (kind === 2) chart.removeIndicator(pick(list));
+      else chart.setScaleMode(pick(['percent', 'linear']));
+      return `compare ${kind}`;
+    },
+    zone() {
+      const zone = pick(['UTC', 'Asia/Tokyo', 'America/New_York', 'Australia/Lord_Howe', 'Asia/Kathmandu', 0, 9 * 3_600_000, -5 * 3_600_000, undefined]);
+      chart.setTimeZone(zone);
+      if (!Number.isFinite(chart.utcOffset)) problems.push(`utcOffset=${chart.utcOffset} in zone ${zone}`);
+      return `zone ${zone}`;
+    },
+    undo() {
+      const dm = chart.drawings;
+      const kind = Math.floor(rand() * 4);
+      const count = dm.items.length;
+      if (kind === 0) {
+        const did = dm.undo();
+        if (did && !dm.canRedo) problems.push('nothing to redo right after an undo');
+      } else if (kind === 1) dm.redo();
+      else if (kind === 2) {
+        // undo then redo comes back to the same drawings
+        const before = JSON.stringify(dm.serialize());
+        if (dm.undo()) {
+          dm.redo();
+          if (JSON.stringify(dm.serialize()) !== before) problems.push('undo → redo changed the drawings');
+        }
+      } else for (let i = 0; i < 120 && dm.undo(); i++);
+      return `undo ${kind} (${count} → ${dm.items.length})`;
+    },
+    replay() {
+      const full = chart.data;
+      const n = full.length;
+      const player = new ReplayPlayer(chart, { sources: [full], speed: pick([1, 30, 5000]) });
+      const moves = Math.floor(between(1, 12));
+      for (let i = 0; i < moves; i++) {
+        const kind = Math.floor(rand() * 7);
+        if (kind === 0) player.seek(n ? full.time[Math.floor(rand() * n)] + pick([0, 1, -1e9, 1e9]) : NaN);
+        else if (kind === 1) player.seekTo(pick([0, 1, n, n + 5, -3, NaN, Math.floor(rand() * (n + 1))]));
+        else if (kind === 2) player.step(pick([1, 7, 0, -1, 1e6]));
+        else if (kind === 3) player.stepBar();
+        else if (kind === 4) player.stepBarBack();
+        else if (kind === 5) player.tick(pick([0, 16, 1000, 1e7]));
+        else chart.trades.set([{ time: n ? full.time[Math.floor(rand() * n)] : 0, price: 1, side: 'buy' }]);
+        chart.renderNow();
+        const shown = chart.data.length;
+        if (player.active && shown !== player.position) problems.push(`replay shows ${shown} bars at position ${player.position}`);
+        if (player.active && shown > 0 && shown <= n && chart.data.time[shown - 1] !== full.time[shown - 1]) problems.push('replay shows a bar from another time');
+        if (player.active && !(chart.trades.until === player.horizon)) problems.push(`trades are cut at ${chart.trades.until}, the horizon is ${player.horizon}`);
+      }
+      player.stop();
+      if (chart.data !== full) problems.push('the data was not given back after the replay');
+      if (chart.trades.until !== Infinity) problems.push(`trades still cut at ${chart.trades.until} after the replay`);
+      return `replay ×${moves}`;
+    },
   };
   const names = Object.keys(ops);
-  const weights = { timeframe: 2, view: 6, scale: 3, live: 4, draw: 3, crosshair: 2, trades: 4, addIndicator: 3, removeIndicator: 1, tweakIndicator: 3, type: 2, tinyData: 1, flatData: 0.5, look: 1.5, roundTrip: 0.5 };
+  const weights = { timeframe: 2, view: 6, scale: 3, live: 4, draw: 3, crosshair: 2, trades: 4, addIndicator: 3, removeIndicator: 1, tweakIndicator: 3, type: 2, tinyData: 1, flatData: 0.5, look: 1.5, roundTrip: 0.5, history: 1.5, compare: 2, zone: 1, undo: 2, replay: 1.5 };
   const total = names.reduce((s, n) => s + (weights[n] ?? 1), 0);
   const choose = () => {
     let r = rand() * total;

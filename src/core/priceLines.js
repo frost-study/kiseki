@@ -31,6 +31,37 @@ export function priceLineRange(lines, own, range = null) {
 }
 
 /**
+ * The draggable price line under a y coordinate (pane px), or null: the nearest one within `slop` px.
+ * @param {{price:number, draggable?:boolean}[]} lines
+ * @param {(price:number)=>number} yOf price → y
+ */
+export function priceLineAt(lines, yOf, y, slop = 5) {
+  let best = null;
+  let dist = slop;
+  for (const line of lines) {
+    if (!line.draggable || !Number.isFinite(line.price)) continue;
+    const d = Math.abs(yOf(line.price) - y);
+    if (d <= dist) {
+      best = line;
+      dist = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * The price a dragged line takes at `price`: rounded to the tick size (10^-precision) and kept inside the
+ * line's own `min` / `max` when it has them.
+ */
+export function snapPrice(price, precision = 2, line = null) {
+  const k = 10 ** Math.max(0, Math.min(12, precision));
+  let p = Math.round(price * k) / k;
+  if (line && Number.isFinite(line.min)) p = Math.max(line.min, p);
+  if (line && Number.isFinite(line.max)) p = Math.min(line.max, p);
+  return p;
+}
+
+/**
  * Pushes boxes apart so none overlap: sorted by `y`, at least `gap` between neighbours, kept inside [top, bottom].
  * Changes `y` in place and returns the boxes in ascending order.
  */

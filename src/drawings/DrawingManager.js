@@ -9,6 +9,8 @@ const HANDLE = 4.5;
  * Points are stored as { t: time (ms), p: price }. Because they are stored by time, not index,
  * they stay in place across timeframe switches. They can also sit in the future, right of the data.
  */
+const UNDO_STEPS = 100;
+
 export class DrawingManager {
   constructor(chart) {
     this.chart = chart;
@@ -69,9 +71,55 @@ export class DrawingManager {
     this.#changed();
   }
 
-  #changed() {
+  /** Every change a user makes ends here; the state before it becomes one step of undo. */
+  #changed(record = true) {
+    if (record) {
+      this.#undo.push(this.#last);
+      if (this.#undo.length > UNDO_STEPS) this.#undo.shift();
+      this.#redo.length = 0;
+    }
+    this.#last = this.serialize();
     this.chart.emit('drawings', this.items);
     this.chart.invalidate('overlay');
+  }
+
+  /* ───────────── Undo / redo ───────────── */
+
+  #undo = [];
+  #redo = [];
+  #last = [];
+
+  get canUndo() {
+    return this.#undo.length > 0;
+  }
+
+  get canRedo() {
+    return this.#redo.length > 0;
+  }
+
+  /** Take back the last change (a drawing added, moved, recolored or removed; "remove all" is one step). */
+  undo() {
+    if (!this.#undo.length) return false;
+    this.#redo.push(this.#last);
+    this.#put(this.#undo.pop());
+    return true;
+  }
+
+  /** Make the change that was last taken back again. */
+  redo() {
+    if (!this.#redo.length) return false;
+    this.#undo.push(this.#last);
+    this.#put(this.#redo.pop());
+    return true;
+  }
+
+  #put(list) {
+    this.items = list.filter((it) => drawingTools.has(it.tool)).map((it) => ({ id: `d${++uid}`, tool: it.tool, points: it.points.map((p) => ({ t: p.t, p: p.p })), color: it.color ?? null }));
+    this.select(null);
+    this.hover = null;
+    this.#draft = null;
+    this.#drag = null;
+    this.#changed(false);
   }
 
   toPx(pt) {
@@ -275,6 +323,9 @@ export class DrawingManager {
     this.hover = null;
     this.#draft = null;
     this.#drag = null;
-    this.#changed();
+    // Another set of drawings (another symbol, a saved layout): nothing of the old one is left to undo.
+    this.#undo.length = 0;
+    this.#redo.length = 0;
+    this.#changed(false);
   }
 }

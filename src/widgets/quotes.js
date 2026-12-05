@@ -6,7 +6,9 @@ export function quoteFrom(daily) {
   if (!n) return null;
   const last = daily.close[n - 1];
   const prev = n > 1 ? daily.close[n - 2] : daily.open[n - 1];
-  return { last, prev, change: last - prev, pct: prev ? ((last - prev) / prev) * 100 : 0, time: daily.time[n - 1] };
+  // What traded on the last complete day (today's own volume is still growing).
+  const turnover = n > 1 ? daily.close[n - 2] * daily.volume[n - 2] : last * daily.volume[n - 1];
+  return { last, prev, change: last - prev, pct: prev ? ((last - prev) / prev) * 100 : 0, time: daily.time[n - 1], turnover };
 }
 
 /**

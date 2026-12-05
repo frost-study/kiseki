@@ -1,4 +1,5 @@
 import { formatMark } from './format.js';
+import { offsetAt } from './timezone.js';
 
 const SEC = 1000;
 const MIN = 60_000;
@@ -15,8 +16,8 @@ const SUBSECOND = 10;
  */
 export function markWeight(t, prev, offset) {
   if (Math.floor(t / SEC) === Math.floor(prev / SEC)) return SUBSECOND;
-  const T = t + offset;
-  const P = prev + offset;
+  const T = t + offsetAt(offset, t);
+  const P = prev + offsetAt(offset, prev);
   if (Math.floor(T / DAY) !== Math.floor(P / DAY)) {
     const a = new Date(T);
     const b = new Date(P);

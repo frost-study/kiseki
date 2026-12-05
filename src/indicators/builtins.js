@@ -1,4 +1,5 @@
 import { indicators } from '../core/Registry.js';
+import { offsetAt } from '../core/timezone.js';
 import { ema, highest, lowest, midpoint, rma, sma, stdev, trueRange, wma } from './math.js';
 
 const DAY = 86_400_000;
@@ -97,11 +98,11 @@ indicators.register({
   },
   buffers: ['pv', 'vol'],
   plots: [{ key: 'value', type: 'line', color: 3 }],
-  calc({ data, inputs, out, from, n, utcOffset, interval }) {
+  calc({ data, inputs, out, from, n, zone, interval }) {
     let anchor = inputs.anchor;
     if (anchor === 'auto') anchor = interval < DAY ? 'day' : interval < 7 * DAY ? 'month' : 'year';
     const period = (t) => {
-      const T = t + utcOffset;
+      const T = t + offsetAt(zone, t);
       if (anchor === 'day') return Math.floor(T / DAY);
       if (anchor === 'week') return Math.floor((Math.floor(T / DAY) + 3) / 7);
       const d = new Date(T);

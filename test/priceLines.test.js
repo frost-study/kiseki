@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { priceLineRange, spreadBoxes } from '../src/core/priceLines.js';
+import { priceLineAt, priceLineRange, snapPrice, spreadBoxes } from '../src/core/priceLines.js';
 
 const own = { min: 100, max: 120 };
 
@@ -37,4 +37,23 @@ test('spreadBoxes: neighbours keep their gap inside the bounds, in ascending ord
   const low = spreadBoxes([{ y: 195 }, { y: 199 }], 19, 9, 200);
   assert.deepEqual(low.map((b) => b.y), [181, 200]);
   assert.deepEqual(spreadBoxes([{ y: 2 }], 19, 9, 200).map((b) => b.y), [9]);
+});
+
+test('priceLineAt: the nearest draggable line within reach; fixed lines are never picked', () => {
+  const y = (price) => 500 - price; // 1 px per unit
+  const lines = [{ price: 100 }, { price: 104, draggable: true }, { price: 110, draggable: true }, { price: NaN, draggable: true }];
+  assert.equal(priceLineAt(lines, y, 500 - 100), lines[1], 'the fixed line under the pointer is skipped for the draggable one 4 px away');
+  assert.equal(priceLineAt(lines, y, 500 - 108), lines[2]);
+  assert.ok([lines[1], lines[2]].includes(priceLineAt(lines, y, 500 - 107)), 'equally near: either, but always one');
+  assert.equal(priceLineAt(lines, y, 500 - 120), null);
+  assert.equal(priceLineAt(lines, y, 500 - 106, 1), null);
+});
+
+test('snapPrice: rounded to the tick size and kept inside the line\'s own limits', () => {
+  assert.equal(snapPrice(101.23456, 2), 101.23);
+  assert.equal(snapPrice(101.5, 0), 102);
+  assert.equal(snapPrice(0.123456, 4), 0.1235);
+  assert.equal(snapPrice(50, 1, { min: 60, max: 90 }), 60);
+  assert.equal(snapPrice(95.04, 1, { min: 60, max: 90 }), 90);
+  assert.equal(snapPrice(75.04, 1, { min: 60 }), 75);
 });

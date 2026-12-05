@@ -11,12 +11,14 @@
  * Options (attributes of the same name on the custom element; multi-word ones are kebab-case):
  *   symbol, timeframe, type        initial symbol, timeframe and chart type
  *   theme ('light'|'dark'|'auto'), scheme ('wa'|'intl'|'sumi'), lang ('ja'|'en')
+ *   time-zone                      IANA name of the zone times are shown in ('America/New_York'); the device's by default
  *   indicators                     ids of the initial indicators ('sma,rsi'; empty for none)
  *   live ('false' to stop), speed  live playback speed
  *   hide                           parts to hide: mast (header) / strip (controls) / dock (drawing tools) / brand
  *   symbol-change ('false' forbids switching symbols)
  *   persist                        localStorage key for saving settings (nothing is saved when omitted)
  *   sample-trades ('true' shows synthetic trade markers, for demos; your own go through `api.chart.trades.set()`)
+ *   replay ('false' hides the replay button)
  *   feed                           data feed (only when created from JavaScript; the shared one by default)
  */
 import { Chart } from '../core/Chart.js';
@@ -24,9 +26,12 @@ import { indicators, drawingTools, seriesTypes } from '../core/Registry.js';
 import * as format from '../core/format.js';
 import { getLocale, t } from '../core/i18n.js';
 import { candleSchemes, themes } from '../core/theme.js';
+import { resolveZone, startOfDay } from '../core/timezone.js';
 import { decodeText, parseCsv } from '../data/csv.js';
 import { sampleTrades } from '../data/sample-trades.js';
 import { TIMEFRAMES, timeframeById } from '../data/timeframes.js';
+import { ReplayPlayer } from '../replay/ReplayPlayer.js';
+import { barIndexAt } from '../trades/TradeMarkers.js';
 import * as ui from './dom.js';
 import { ICON, h, menuItem, svg } from './dom.js';
 import { flag, getFeed, list, mountWidget, onLocaleChange, setWidgetLocale } from './shared.js';
@@ -58,6 +63,7 @@ export function createChartWidget(container, options = {}) {
     live: true,
     speed: 20,
     sampleTrades: false,
+    compare: [],
     layout: null,
     drawings: {},
     ...saved,
@@ -73,7 +79,7 @@ export function createChartWidget(container, options = {}) {
   const fallbackLang = !storeKey ? getLocale() : navigator.language?.startsWith('ja') ? 'ja' : 'en';
   state.lang = setWidgetLocale(options.lang ?? state.lang ?? fallbackLang);
 
-  const utcOffset = -new Date().getTimezoneOffset() * 60_000;
+  let zoneOption = options.timeZone;
   const feed = options.feed ?? getFeed();
   feed.speed = state.speed;
   if (!feed.symbol(state.symbol)) state.symbol = feed.symbols[0].id;
@@ -88,8 +94,9 @@ export function createChartWidget(container, options = {}) {
   const strip = h('nav', { class: 'strip', 'aria-label': t('View controls') });
   const stage = h('main', { class: 'stage' });
   const dock = h('footer', { class: 'dock' });
+  const replayBar = h('nav', { class: 'replay', hidden: true });
   const floatbar = h('div', { class: 'floatbar' });
-  root.append(mast, strip, stage, dock);
+  root.append(mast, strip, replayBar, stage, dock);
   root.lang = state.lang;
 
   // Menus, dialogs and toasts are mounted inside this widget's root.
@@ -97,7 +104,7 @@ export function createChartWidget(container, options = {}) {
   const openDialog = (title, parts) => ui.openDialog(root, title, parts);
   const toast = (text) => ui.toast(root, text);
 
-  const chart = new Chart(stage, { theme: mount.theme, scheme: state.scheme, type: state.type, utcOffset });
+  const chart = new Chart(stage, { theme: mount.theme, scheme: state.scheme, type: state.type, timeZone: resolveZone(zoneOption) });
   stage.append(floatbar);
   stage.dataset.drop = t('Drop a CSV here to import it');
   mount.onAuto((theme) => {
@@ -105,6 +112,9 @@ export function createChartWidget(container, options = {}) {
     renderTop();
     renderFloatbar();
   });
+
+  // Older history on demand, when the feed can serve it (not during a replay, whose data is the replay's own).
+  if (typeof feed.older === 'function') chart.setHistoryLoader(({ before, count }) => (player ? null : feed.older(state.symbol, state.tf, before, count)));
 
   if (state.layout) {
     chart.restore({ scaleMode: state.layout.scaleMode, indicators: state.layout.indicators });
@@ -146,10 +156,17 @@ export function createChartWidget(container, options = {}) {
   // Synthetic trade markers for the demo. Markers set by the host (api.chart.trades.set) are left alone.
   let samplesShown = false;
 
-  function applySampleTrades() {
-    if (state.sampleTrades) chart.trades.set(sampleTrades(chart.data, { precision: chart.main.precision }));
+  function applySampleTrades(data = replayFull ?? chart.data) {
+    if (state.sampleTrades) chart.trades.set(sampleTrades(data, { precision: chart.main.precision }));
     else if (samplesShown) chart.trades.clear();
     samplesShown = state.sampleTrades;
+  }
+
+  /** Show times in another zone: an IANA name, an offset in ms, a TimeZone, or nothing for the device's zone. */
+  function setTimeZone(zone) {
+    zoneOption = zone;
+    chart.setTimeZone(resolveZone(zone));
+    if (player) renderReplayPosition();
   }
 
   function setSampleTrades(on) {
@@ -158,7 +175,7 @@ export function createChartWidget(container, options = {}) {
     save();
   }
 
-  async function load({ keepView = false } = {}) {
+  async function load({ keepView = false, keepZoom = false } = {}) {
     const token = ++loadToken;
     unsubscribe?.();
     unsubscribe = null;
@@ -171,8 +188,25 @@ export function createChartWidget(container, options = {}) {
     // Raw ticks have no OHLC, so show them with a line-style type.
     chart.setType(isRawTicks() ? state.tickType : state.type);
     chart.setSymbol({ name: sym.id, description: t(sym.description), precision: sym.precision }, tf.label);
-    chart.setData(data, { keepView });
+    if (player) {
+      // A timeframe switch during a replay: the same moment, on the new bars.
+      const at = player.time;
+      const playing = player.playing;
+      player.stop({ restore: false });
+      replayFull = data;
+      applySampleTrades(data);
+      player = createPlayer();
+      seekReplay(at);
+      if (playing) player.play();
+      syncCompares();
+      renderTop();
+      renderReplay();
+      save();
+      return;
+    }
+    chart.setData(data, { keepView, keepZoom });
     applySampleTrades();
+    syncCompares();
     if (state.live && !sym.static) {
       unsubscribe = feed.subscribe(sym.id, tf.id, (bar, isNew) => (isNew ? chart.append(bar) : chart.update(bar)), data);
     }
@@ -182,6 +216,7 @@ export function createChartWidget(container, options = {}) {
 
   function setSymbol(id) {
     if (id === state.symbol || !feed.symbol(id)) return;
+    dropReplay();
     state.drawings[state.symbol] = chart.drawings.serialize();
     state.symbol = id;
     chart.drawings.restore(state.drawings[id] ?? []);
@@ -206,8 +241,265 @@ export function createChartWidget(container, options = {}) {
 
   function setLive(on) {
     state.live = on;
+    dropReplay();
     load({ keepView: true });
   }
+
+  /* ───────────── Comparison with other symbols ───────────── */
+
+  /** Symbol id → { ind (the comparison on the chart), data, off (its live subscription) }. */
+  const compares = new Map();
+  if (!Array.isArray(state.compare)) state.compare = [];
+  let compareFrame = 0;
+
+  function dropCompare(id) {
+    const c = compares.get(id);
+    if (!c) return;
+    c.off?.();
+    compares.delete(id);
+    chart.removeIndicator(c.ind);
+  }
+
+  /** Bring the comparisons in line with `state.compare`, the symbol and the timeframe. */
+  async function syncCompares() {
+    const token = loadToken;
+    const tf = state.tf;
+    for (const id of [...compares.keys()]) {
+      const c = compares.get(id);
+      c.off?.();
+      c.off = null;
+      if (id === state.symbol || !state.compare.includes(id)) dropCompare(id);
+    }
+    for (const id of state.compare) {
+      const sym = feed.symbol(id);
+      if (!sym || id === state.symbol || !feed.timeframes(id).includes(tf)) {
+        dropCompare(id);
+        continue;
+      }
+      const data = await feed.history(id, tf);
+      if (token !== loadToken || tf !== state.tf || !state.compare.includes(id)) return;
+      let c = compares.get(id);
+      if (c) {
+        c.off?.();
+        c.data = data;
+        chart.updateComparison(c.ind, data);
+      } else {
+        c = { ind: chart.addComparison(data, { name: id, precision: sym.precision }), data, off: null };
+        compares.set(id, c);
+      }
+      // Its own ticks keep its data current; the line follows on the next frame.
+      if (state.live && !player && !sym.static) {
+        c.off = feed.subscribe(id, tf, (bar, isNew) => {
+          if (isNew) data.push(bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume);
+          else data.setLast(bar.open, bar.high, bar.low, bar.close, bar.volume);
+          compareFrame ||= requestAnimationFrame(() => {
+            compareFrame = 0;
+            for (const other of compares.values()) chart.refreshIndicator(other.ind);
+          });
+        }, data);
+      }
+    }
+  }
+
+  function toggleCompare(id) {
+    const on = !state.compare.includes(id);
+    state.compare = on ? [...state.compare, id] : state.compare.filter((other) => other !== id);
+    // Two instruments are compared by how far each has moved, so the first comparison switches to percent.
+    if (on && state.compare.length === 1 && chart.scaleMode !== 'percent') chart.setScaleMode('percent');
+    syncCompares().then(renderTop);
+    updateStatus();
+    save();
+  }
+
+  function compareMenu(menu, close) {
+    menu.append(h('h6', null, t('Compare with')));
+    const tf = state.tf;
+    for (const s of feed.symbols) {
+      if (s.id === state.symbol) continue;
+      menu.append(menuItem({ label: s.id, sub: t(s.description), on: state.compare.includes(s.id), disabled: !feed.timeframes(s.id).includes(tf), onclick: () => (close(), toggleCompare(s.id)) }));
+    }
+  }
+
+  /* ───────────── Replay ───────────── */
+
+  /** The player while a replay is on, and what the chart showed before it (every bar of the timeframe). */
+  let player = null;
+  let replayFull = null;
+  let picking = false;
+  /** Bars per second, or 'real' for the pace of the market itself. */
+  let replaySpeed = 2;
+  const scrub = h('input', { class: 'scrub', type: 'range', min: 0, max: 0, step: 1, value: 0 });
+  const clock = h('span', { class: 'clock' });
+
+  const speedOf = () => (replaySpeed === 'real' ? 1000 / player.replay.barMs : replaySpeed);
+
+  function createPlayer() {
+    const tf = timeframeById.get(state.tf);
+    // The finest data the feed has, so the forming bar moves tick by tick; without it, one bar at a time.
+    const sources = feed.replaySources?.(state.symbol, tf.id);
+    const next = new ReplayPlayer(chart, sources?.length ? { sources, timeframe: tf, utcOffset: feed.utcOffset ?? chart.zone } : { sources: [replayFull] });
+    next.speed = replaySpeed === 'real' ? 1000 / next.replay.barMs : replaySpeed;
+    next.on('time', renderReplayPosition);
+    next.on('state', renderReplay);
+    next.on('end', renderReplay);
+    return next;
+  }
+
+  /** Move the replay to a time, keeping at least one bar on the chart. */
+  function seekReplay(time) {
+    player.seek(time);
+    if (!player.position) player.seekTo(1);
+  }
+
+  /** Make bar i of the full data the last complete one. */
+  function seekReplayBar(i) {
+    const n = replayFull.length;
+    seekReplay(i + 1 < n ? replayFull.time[i + 1] - 1 : Infinity);
+  }
+
+  function setPicking(on) {
+    picking = on;
+    stage.classList.toggle('picking', on);
+  }
+
+  /** Start replaying with bar `index` of the chart as the first one to come. */
+  function startReplay(index) {
+    setPicking(false);
+    if (player || !chart.data.length) return;
+    unsubscribe?.();
+    unsubscribe = null;
+    for (const c of compares.values()) {
+      c.off?.();
+      c.off = null;
+    }
+    loadToken++;
+    replayFull = chart.data;
+    player = createPlayer();
+    seekReplayBar(Math.max(0, Math.min(replayFull.length - 1, index - 1)));
+    renderTop();
+    renderReplay();
+  }
+
+  /** Forget the replay without touching the chart (the caller is about to load data). */
+  function dropReplay() {
+    setPicking(false);
+    if (player) {
+      player.stop({ restore: false });
+      player = null;
+      replayFull = null;
+    }
+    renderReplay();
+  }
+
+  /** Leave the replay: the chart shows everything again, still looking at the moment the replay had reached. */
+  function stopReplay() {
+    if (!player) {
+      setPicking(false);
+      renderTop();
+      renderReplay();
+      return;
+    }
+    const at = player.time;
+    const full = replayFull;
+    dropReplay();
+    chart.setData(full, { keepZoom: true });
+    if (at === at) chart.scrollToTime(at, false);
+    if (state.live && !feed.symbol(state.symbol).static) load({ keepView: true, keepZoom: true });
+    else renderTop();
+  }
+
+  function toggleReplay() {
+    if (player || picking) return stopReplay();
+    setPicking(true);
+    renderTop();
+    renderReplay();
+  }
+
+  function setReplaySpeed(speed) {
+    replaySpeed = speed;
+    if (player) player.speed = speedOf();
+    renderReplay();
+  }
+
+  function replaySpeedMenu(menu, close) {
+    menu.append(h('h6', null, t('Playback speed')));
+    const tf = timeframeById.get(state.tf);
+    const choices = [[1], [2], [5], [10], [30], [100]].map(([n]) => [n, t('{n} bars/s', { n })]);
+    if (tf.ms) choices.unshift(['real', t('Real time')]);
+    for (const [speed, label] of choices) menu.append(menuItem({ label, on: replaySpeed === speed, onclick: () => (close(), setReplaySpeed(speed)) }));
+  }
+
+  function renderReplayPosition() {
+    if (!player) return;
+    const n = replayFull.length;
+    scrub.max = Math.max(0, n - 1);
+    scrub.value = Math.max(0, Math.min(n - 1, barIndexAt(replayFull, player.time)));
+    clock.textContent = format.formatDateTime(player.time, chart.zone, Math.min(replayFull.interval, 1000));
+  }
+
+  function renderReplay() {
+    ui.closeMenus();
+    replayBar.hidden = !player && !picking;
+    replayBar.setAttribute('aria-label', t('Replay controls'));
+    if (replayBar.hidden) return;
+    const exit = h('button', { class: 'btn', title: t('Exit replay'), html: `${svg(ICON.close)}<span class="hide-narrow">${t('Exit')}</span>`, onclick: stopReplay });
+    if (!player) {
+      replayBar.replaceChildren(h('span', { class: 'hint' }, t('Click the bar to start from')), h('div', { class: 'spacer' }), exit);
+      return;
+    }
+    const done = player.done;
+    const caret = svg(ICON.caret, 'caret');
+    const speedBtn = h('button', { class: 'btn num', title: t('Playback speed'), html: `${replaySpeed === 'real' ? t('Real time') : t('{n} bars/s', { n: replaySpeed })}${caret}`, onclick: () => openMenu(speedBtn, replaySpeedMenu) });
+    scrub.setAttribute('aria-label', t('Replay position'));
+    replayBar.replaceChildren(
+      h('button', {
+        class: 'btn icon',
+        title: t('Choose another start'),
+        html: svg(ICON.reset),
+        onclick: () => {
+          stopReplay();
+          toggleReplay();
+        },
+      }),
+      h('div', { class: 'sep' }),
+      h('button', { class: 'btn icon', title: t('Previous bar (,)'), html: svg(ICON.stepBack), onclick: () => player.pause().stepBarBack() }),
+      h('button', { class: 'btn icon' + (player.playing ? ' on' : ''), title: t('Play / pause (Space)'), 'aria-pressed': player.playing, disabled: done, html: svg(player.playing ? ICON.pause : ICON.play), onclick: () => player.toggle() }),
+      h('button', { class: 'btn icon', title: t('Next bar (.)'), disabled: done, html: svg(ICON.stepFwd), onclick: () => player.pause().stepBar() }),
+      h('button', { class: 'btn num', title: t('One step of the finest data'), disabled: done, onclick: () => player.pause().step(1) }, '+1'),
+      speedBtn,
+      scrub,
+      clock,
+      exit,
+    );
+    renderReplayPosition();
+  }
+
+  scrub.addEventListener('input', () => {
+    if (!player) return;
+    player.pause();
+    seekReplayBar(Number(scrub.value));
+  });
+
+  // Picking the start: a click (not a drag) on the plot.
+  let pickDown = null;
+  stage.addEventListener('pointerdown', (e) => (pickDown = { x: e.clientX, y: e.clientY }), true);
+  stage.addEventListener('click', (e) => {
+    if (!picking || !pickDown || Math.hypot(e.clientX - pickDown.x, e.clientY - pickDown.y) > 5) return;
+    const rect = chart.root.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x < 0 || x > chart.plotWidth || !chart.root.contains(e.target)) return;
+    startReplay(Math.round(chart.timeScale.indexAt(x)));
+  });
+
+  root.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && picking) return stopReplay();
+    if (!player || e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(e.composedPath()[0]?.tagName ?? '')) return;
+    if (e.key === ' ') player.toggle();
+    else if (e.key === '.') player.pause().stepBar();
+    else if (e.key === ',') player.pause().stepBarBack();
+    else return;
+    e.preventDefault();
+  });
 
   function setTheme(theme, scheme = state.scheme) {
     state.theme = theme;
@@ -231,7 +523,8 @@ export function createChartWidget(container, options = {}) {
     const tf = timeframeById.get(state.tf);
     const Type = seriesTypes.get(chart.type);
     const caret = svg(ICON.caret, 'caret');
-    const live = state.live && !sym.static;
+    const replaying = !!player || picking;
+    const live = state.live && !sym.static && !replaying;
 
     const symbolBtn = h(
       'button',
@@ -240,20 +533,24 @@ export function createChartWidget(container, options = {}) {
       h('span', { class: 'desc hide-narrow' }, `${t(sym.description)} · ${t(sym.kind)}`),
       h('span', { html: caret, style: 'display:contents' }),
     );
-    const speedBtn = h('button', { class: 'btn num hide-narrow', title: t('Live playback speed'), html: `×${state.speed}${caret}`, disabled: sym.static, onclick: () => openMenu(speedBtn, speedMenu) });
+    const speedBtn = h('button', { class: 'btn num hide-narrow', title: t('Live playback speed'), html: `×${state.speed}${caret}`, disabled: sym.static || replaying, onclick: () => openMenu(speedBtn, speedMenu) });
     const settingsBtn = h('button', { class: 'btn icon', title: t('Settings'), html: svg(ICON.sliders), onclick: () => openMenu(settingsBtn, settingsMenu) });
-    mast.replaceChildren(
+    const mastParts = [
       h('div', { class: 'brand hide-narrow', hidden: hidden.has('brand') }, 'Kiseki'),
       symbolBtn,
       h('div', { class: 'quote' }, quote.last, quote.chg, quote.note),
       h('div', { class: 'spacer' }),
-      h('button', { class: 'btn live' + (live ? ' on' : ''), title: t('Start / stop the (synthetic) live feed'), 'aria-pressed': live, disabled: sym.static, onclick: () => setLive(!state.live) }, h('span', { class: 'dot' }), t('Live')),
+      flag(options.replay ?? true)
+        ? h('button', { class: 'btn' + (replaying ? ' on' : ''), title: t('Go back in time and play the market forward again'), 'aria-pressed': replaying, html: `${svg(ICON.replay)}<span class="hide-narrow">${t('Replay')}</span>`, onclick: toggleReplay })
+        : null,
+      h('button', { class: 'btn live' + (live ? ' on' : ''), title: t('Start / stop the (synthetic) live feed'), 'aria-pressed': live, disabled: sym.static || replaying, onclick: () => setLive(!state.live) }, h('span', { class: 'dot' }), t('Live')),
       speedBtn,
       h('div', { class: 'sep hide-narrow' }),
       h('button', { class: 'btn icon hide-narrow', title: t('Save as image'), html: svg(ICON.camera), onclick: screenshot }),
       h('button', { class: 'btn icon hide-narrow', title: t('Switch theme (now: {name})', { name: t(chart.theme.label) }), html: svg(chart.theme.name === 'dark' ? ICON.sun : ICON.moon), onclick: () => setTheme(chart.theme.name === 'dark' ? 'light' : 'dark') }),
       settingsBtn,
-    );
+    ];
+    mast.replaceChildren(...mastParts.filter(Boolean));
 
     const quick = QUICK_TF.includes(tf.id);
     const tfMore = h('button', {
@@ -264,6 +561,7 @@ export function createChartWidget(container, options = {}) {
       onclick: () => openMenu(tfMore, timeframeMenu),
     });
     const typeBtn = h('button', { class: 'btn', title: t('Chart type'), html: `${svg(Type.icon)}<span class="hide-narrow">${t(Type.label)}</span>${caret}`, onclick: () => openMenu(typeBtn, typeMenu) });
+    const compareBtn = h('button', { class: 'btn' + (state.compare.length ? ' marked' : ''), title: t('Compare with another symbol'), html: `${svg(ICON.compare)}<span class="hide-narrow">${t('Compare')}</span>${caret}`, onclick: () => openMenu(compareBtn, compareMenu) });
     const rangeBtn = h('button', { class: 'btn', title: t('Visible range'), html: `<span>${t('Range')}</span>${caret}`, onclick: () => openMenu(rangeBtn, rangeMenu) });
     const mode = (id, label, title) => (scaleButtons[id] = h('button', { class: 'btn', title, onclick: () => setScale(id) }, label));
     strip.replaceChildren(
@@ -275,6 +573,7 @@ export function createChartWidget(container, options = {}) {
       h('div', { class: 'sep' }),
       typeBtn,
       h('button', { class: 'btn', title: t('Add an indicator'), html: `${svg(ICON.wave)}<span>${t('Indicators')}</span>`, onclick: indicatorDialog }),
+      compareBtn,
       rangeBtn,
       h('div', { class: 'spacer' }),
       h('span', { class: 'label hide-narrow' }, t('Scale')),
@@ -301,7 +600,7 @@ export function createChartWidget(container, options = {}) {
     if (daily) {
       ref = n > 1 ? d.close[n - 2] : d.open[0];
     } else {
-      const dayStart = Math.floor((d.lastTime + utcOffset) / DAY) * DAY - utcOffset;
+      const dayStart = startOfDay(chart.zone, d.lastTime);
       const i = d.lowerBound(dayStart);
       ref = i > 0 ? d.close[i - 1] : d.open[0];
     }
@@ -383,6 +682,7 @@ export function createChartWidget(container, options = {}) {
     renderTop();
     renderTools();
     renderFloatbar();
+    renderReplay();
     save();
   });
 
@@ -429,7 +729,7 @@ export function createChartWidget(container, options = {}) {
       const q = search.value.trim().toLowerCase();
       // Search both the source text and its translation, so it works in either language.
       const haystack = (d) => [d.id, d.name, d.title, d.category, t(d.name), t(d.title), t(d.category)].join(' ').toLowerCase();
-      const defs = indicators.list().filter((d) => !q || haystack(d).includes(q));
+      const defs = indicators.list().filter((d) => !d.hidden && (!q || haystack(d).includes(q)));
       const groups = new Map();
       for (const d of defs) groups.set(d.category ?? t('Other'), [...(groups.get(d.category ?? t('Other')) ?? []), d]);
       list.replaceChildren();
@@ -469,7 +769,8 @@ export function createChartWidget(container, options = {}) {
     const form = h('div', { class: 'form' });
     const build = () => {
       form.replaceChildren();
-      const inputs = Object.entries(def.inputs ?? {});
+      // Inputs that hold the host's own values (type 'data') are not settings.
+      const inputs = Object.entries(def.inputs ?? {}).filter(([, spec]) => ['int', 'float', 'bool', 'source', 'select'].includes(spec.type));
       if (inputs.length) form.append(h('h6', null, t('Parameters')));
       for (const [key, spec] of inputs) {
         let control;
@@ -555,8 +856,10 @@ export function createChartWidget(container, options = {}) {
           toast(t('{n} drawings removed', { n }));
         },
       }),
+      h('button', { class: 'btn icon', title: t('Undo (Ctrl+Z)'), html: svg(ICON.undo), disabled: !d.canUndo, onclick: () => d.undo() }),
+      h('button', { class: 'btn icon', title: t('Redo (Ctrl+Shift+Z)'), html: svg(ICON.redo), disabled: !d.canRedo, onclick: () => d.redo() }),
       // Only when there is something to show or hide.
-      chart.trades.count
+      chart.trades.items.length
         ? h('button', {
             class: 'btn icon' + (chart.trades.visible ? ' on' : ''),
             title: t('Trade markers (show / hide)'),
@@ -641,6 +944,9 @@ export function createChartWidget(container, options = {}) {
       [['Home', 'End'], t('Oldest / latest bar')],
       [['Esc'], t('Cancel drawing / deselect')],
       [['Delete'], t('Remove the selected drawing')],
+      [['Ctrl+Z', 'Ctrl+Shift+Z'], t('Undo / redo a change to the drawings')],
+      [['Space'], t('Replay: play / pause')],
+      [[',', '.'], t('Replay: previous / next bar')],
       [[t('Point at a trade marker')], t('Exact price, time and result of the trade')],
       [[t('Drop a CSV')], t('Import your own data (time, open, high, low, close, volume)')],
     ];
@@ -653,6 +959,7 @@ export function createChartWidget(container, options = {}) {
     try {
       const { data, precision } = parseCsv(decodeText(await file.arrayBuffer()));
       const id = file.name.replace(/\.[^.]+$/, '').slice(0, 24) || 'CSV';
+      dropReplay();
       state.drawings[state.symbol] = chart.drawings.serialize();
       feed.addStatic(id, data, { description: file.name, precision });
       state.symbol = id;
@@ -691,7 +998,16 @@ export function createChartWidget(container, options = {}) {
   });
   chart.on('drawing:select', renderFloatbar);
   chart.on('trades', renderTools);
-  chart.on('indicators', save);
+  chart.on('indicators', () => {
+    // A comparison removed from the legend is no longer wanted.
+    for (const [id, c] of compares) {
+      if (chart.indicators.includes(c.ind)) continue;
+      c.off?.();
+      compares.delete(id);
+      state.compare = state.compare.filter((other) => other !== id);
+    }
+    save();
+  });
   chart.on('indicator:settings', indicatorSettings);
   chart.on('frame', () => {
     const now = performance.now();
@@ -717,6 +1033,11 @@ export function createChartWidget(container, options = {}) {
     setLanguage,
     setLive,
     setSampleTrades,
+    setTimeZone,
+    /** Replay: `startReplay(barIndex)` cuts the chart before that bar; `replay()` is the ReplayPlayer while one is on. */
+    startReplay,
+    stopReplay,
+    replay: () => player,
     /** Apply changed attributes (options) without recreating the widget. */
     update(next) {
       if (next.symbol && next.symbol !== state.symbol) setSymbol(next.symbol);
@@ -726,6 +1047,7 @@ export function createChartWidget(container, options = {}) {
       if (next.lang && next.lang !== state.lang) setLanguage(next.lang);
       if (next.live !== undefined && flag(next.live) !== state.live) setLive(flag(next.live));
       if (next.sampleTrades !== undefined && flag(next.sampleTrades) !== state.sampleTrades) setSampleTrades(flag(next.sampleTrades));
+      if (next.timeZone !== zoneOption) setTimeZone(next.timeZone);
     },
     /** Pause / resume auto-saving (so tests that scramble the chart do not overwrite saved settings). */
     pauseSaving(on = true) {
@@ -734,6 +1056,9 @@ export function createChartWidget(container, options = {}) {
     },
     destroy() {
       clearTimeout(saveTimer);
+      player?.stop({ restore: false });
+      cancelAnimationFrame(compareFrame);
+      for (const c of compares.values()) c.off?.();
       unsubscribe?.();
       offLocale();
       ui.closeMenus();

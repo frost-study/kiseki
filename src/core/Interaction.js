@@ -1,3 +1,5 @@
+import { priceLineAt, snapPrice } from './priceLines.js';
+
 /**
  * Pointer, wheel and keyboard interaction.
  *
@@ -8,6 +10,7 @@
  *   Drag a pane border       resize panes
  *   ← → / ↑ ↓ / Home / End   pan / zoom / oldest / latest
  *   Esc / Delete             cancel drawing / remove the selected drawing
+ *   Ctrl+Z / Ctrl+Shift+Z    undo / redo a change to the drawings (Cmd on a Mac; Ctrl+Y also redoes)
  *   Point at a trade marker  show its details; a click or tap emits 'trade:click'
  *   Point at a bar marker    emits 'marker:hover'; a click or tap emits 'marker:click'
  */
@@ -57,6 +60,17 @@ export class Interaction {
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
+  /** The draggable price line under the pointer (main pane, plot or axis), unless a drawing or a drawing tool has it. */
+  #lineAt(z, y) {
+    const chart = this.chart;
+    const main = chart.panes[0];
+    const d = chart.drawings;
+    if (z.pane !== main || d.tool || d.hover || d.busy || !chart.priceLines.length) return null;
+    return priceLineAt(chart.priceLines, (price) => main.scale.y(price), y - main.rect.y);
+  }
+
+  #lineHover = null;
+
   /** Which region a coordinate falls in. */
   #zone(x, y) {
     const chart = this.chart;
@@ -77,7 +91,9 @@ export class Interaction {
     else if (z.zone === 'time') c = 'ew-resize';
     else if (z.zone === 'sep') c = 'row-resize';
     else if (z.zone === 'corner') c = 'default';
-    else if (!d.tool && (d.hover || this.chart.trades.hover || this.chart.markers.hover)) c = 'pointer';
+    else if (!d.tool && d.hover) c = 'pointer';
+    else if (this.#lineHover) c = 'ns-resize';
+    else if (!d.tool && (this.chart.trades.hover || this.chart.markers.hover)) c = 'pointer';
     this.chart.root.style.cursor = c;
   }
 
@@ -115,7 +131,14 @@ export class Interaction {
 
     const z = this.#zone(x, y);
     const main = chart.panes[0];
-    if (z.zone === 'plot') {
+    const line = z.zone === 'plot' || z.zone === 'axis' ? this.#lineAt(z, y) : null;
+    if (line) {
+      // A draggable price line (a stop, a target): the scale holds still while it moves.
+      this.#mode = 'line';
+      this.#state = { line, from: line.price, auto: main.scale.auto };
+      main.scale.auto = false;
+      chart.root.style.cursor = 'ns-resize';
+    } else if (z.zone === 'plot') {
       if (z.pane === main && chart.drawings.down(x, y - main.rect.y)) {
         this.#mode = 'draw';
       } else {
@@ -177,6 +200,16 @@ export class Interaction {
         chart.drawings.move(x, y - main.rect.y);
         chart.setCrosshair(x, y, main);
         return;
+      case 'line': {
+        const yPane = Math.max(0, Math.min(main.rect.h, y - main.rect.y));
+        const price = snapPrice(main.scale.value(yPane), chart.main.precision, s.line);
+        if (price !== s.line.price && Number.isFinite(price)) {
+          chart.updatePriceLine(s.line, { price });
+          chart.emit('priceline:drag', { line: s.line, price, from: s.from });
+        }
+        if (x < chart.plotWidth) chart.setCrosshair(x, main.rect.y + main.scale.y(price), main);
+        return;
+      }
       case 'axis':
         s.pane.scale.zoom(Math.exp((y - s.y) * 0.006));
         s.y = y;
@@ -194,9 +227,11 @@ export class Interaction {
       default: {
         if (e.target.closest('.kc-actions, .kc-live')) return;
         const z = this.#zone(x, y);
+        this.#lineHover = null;
         if (z.zone === 'plot') {
           const d = chart.drawings;
           if (z.pane === main || d.busy) d.move(x, y - main.rect.y);
+          this.#lineHover = this.#lineAt(z, y);
           // Drawings come first: a marker under a drawing or a drawing tool is not hovered.
           if (z.pane === main && !d.tool && !d.hover && !d.busy) {
             chart.trades.pointer(x, y - main.rect.y);
@@ -245,6 +280,10 @@ export class Interaction {
     this.#mode = null;
     if (mode === 'draw') {
       chart.drawings.up(x, y - chart.panes[0].rect.y);
+    } else if (mode === 'line') {
+      chart.panes[0].scale.auto = s.auto;
+      chart.invalidate();
+      if (s.line.price !== s.from) chart.emit('priceline:change', { line: s.line, price: s.line.price, from: s.from });
     } else if (mode === 'pan') {
       const moved = Math.hypot(x - s.sx, y - s.sy);
       if (moved < 5 && e.type === 'pointerup') this.#tapTrade(s.pane, x, y);
@@ -328,6 +367,11 @@ export class Interaction {
   #key(e) {
     const chart = this.chart;
     if (chart.options.interactive === false) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && ['z', 'Z', 'y', 'Y'].includes(e.key)) {
+      const redo = e.shiftKey || e.key === 'y' || e.key === 'Y';
+      if (redo ? chart.drawings.redo() : chart.drawings.undo()) e.preventDefault();
+      return;
+    }
     chart.releaseFit();
     const ts = chart.timeScale;
     const step = Math.max(40, ts.barSpacing * (e.shiftKey ? 20 : 4));

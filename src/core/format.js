@@ -1,4 +1,5 @@
 import { getLocale } from './i18n.js';
+import { offsetAt } from './timezone.js';
 
 const DAY = 86_400_000;
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
@@ -48,9 +49,9 @@ export function formatSigned(v, precision = 2) {
   return (v > 0 ? '+' : v < 0 ? '−' : '') + formatPrice(Math.abs(v), precision);
 }
 
-/** Wall-clock parts after adding utcOffset (ms). */
+/** Wall-clock parts in a time zone (a fixed offset in ms, or a TimeZone). */
 export function dateParts(t, offset = 0) {
-  const d = new Date(t + offset);
+  const d = new Date(t + offsetAt(offset, t));
   return {
     y: d.getUTCFullYear(),
     mo: d.getUTCMonth() + 1,
@@ -66,7 +67,7 @@ export function dateParts(t, offset = 0) {
 /**
  * Date-time text for the crosshair. The level of detail follows the bar interval.
  * @param {number} t      UNIX milliseconds
- * @param {number} offset time zone offset (ms)
+ * @param {number|object} offset time zone: a fixed offset (ms) or a TimeZone
  * @param {number} interval bar interval (ms)
  */
 export function formatDateTime(t, offset, interval) {

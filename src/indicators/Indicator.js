@@ -1,5 +1,6 @@
 import { MinMaxIndex } from '../core/MinMaxIndex.js';
 import { formatCompact, formatPrice } from '../core/format.js';
+import { offsetAt } from '../core/timezone.js';
 import { t } from '../core/i18n.js';
 import { drawColumns, drawDots, fillBand, fillCloud, strokeLine } from '../core/plots.js';
 import { resolveColor, withAlpha } from '../core/theme.js';
@@ -28,15 +29,23 @@ const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
  *     { key, type: 'dots', color },
  *     { type: 'band',  a, b, color, opacity },                 // fill between two lines
  *     { type: 'cloud', a, b, above, below, opacity, offset },  // fill colored by which line is on top
- *     { type: 'custom', back, key, column, range, draw(view, ctx, self) },
+ *     { type: 'custom', back, key, column, range, colorable, draw(view, ctx, self), last(ctx, self, theme) },
  *       // Draw it yourself. For things whose shape depends on the visible range (e.g. a volume profile).
  *       // With a `key`, `range: true` makes its values part of the price range (otherwise the plot is not autoscaled to).
- *       // self: { state (per-instance storage), index (LOD of `key`), array, color(c), format(v), tickSize }
+ *       // `range` can also be a function (ctx, self, {min, max}, a, b) => {min, max} | null, for values that are drawn
+ *       // transformed (a comparison rebased to the main series); `last` returns an axis label { value, color, line };
+ *       // `colorable` lists the plot in the color settings.
+ *       // self: { state (per-instance storage), index (LOD of `key`), array, style (this instance's overrides), color(c), format(v), tickSize }
  *   ],
  *   legend(ctx, i, theme, self) { return [{ k, v, color }] },   // build the legend yourself
+ *   caption(inputs) { return 'text' },                          // the instance's name in the legend, instead of name + numbers
+ *   hidden: true,                  // not offered in the list of indicators (the host adds it itself)
+ *   transient: true,               // not part of chart.serialize()
  *   guides: [70, 30],              // horizontal guide lines
  *   zone: [30, 70],                // faint fill between guides
- *   calc({ data, n, from, inputs, out, src, utcOffset, interval }) { ... }
+ *   calc({ data, n, from, inputs, out, src, zone, utcOffset, interval }) { ... }
+ *       // zone: the chart's time zone (a fixed offset in ms or a TimeZone; read it with offsetAt(zone, time));
+ *       // utcOffset: its offset at the latest bar, as a number
  *
  * Values the host computed itself (not derived from the bars) can come in through an input of any type, e.g.
  * `inputs: { values: { type: 'data', default: null, inTitle: false } }`: `chart.updateIndicator(ind, { values })`
@@ -74,6 +83,7 @@ export class Indicator {
       out: this.out,
       src: (name) => this.#source(name),
       utcOffset: 0,
+      zone: 0,
       interval: 60_000,
     };
   }
@@ -85,6 +95,7 @@ export class Indicator {
   #ctx;
 
   get title() {
+    if (typeof this.def.caption === 'function') return this.def.caption(this.inputs);
     const params = [];
     for (const [key, spec] of Object.entries(this.def.inputs ?? {})) {
       const val = this.inputs[key];
@@ -121,7 +132,8 @@ export class Indicator {
     ctx.data = d;
     ctx.n = n;
     ctx.from = Math.max(0, Math.min(from, n));
-    ctx.utcOffset = this.chart ? this.chart.utcOffset : 0;
+    ctx.zone = this.chart ? (this.chart.zone ?? this.chart.utcOffset ?? 0) : 0;
+    ctx.utcOffset = offsetAt(ctx.zone, n ? d.time[n - 1] : 0);
     ctx.interval = d.interval;
     this.def.calc(ctx);
     for (const [key, idx] of this.#index) {
@@ -185,7 +197,8 @@ export class Indicator {
       if (!idx || (plot.type === 'custom' && !plot.range)) continue;
       const off = this.#offset(plot);
       const arr = this.#array(plot.key);
-      const r = idx.query(arr, arr, ra - off, rb - off);
+      let r = idx.query(arr, arr, ra - off, rb - off);
+      if (r && typeof plot.range === 'function') r = plot.range(this.#ctx, this.#self(plot), r, _a, _b);
       if (!r) continue;
       if (r.min < mn) mn = r.min;
       if (r.max > mx) mx = r.max;
@@ -229,6 +242,7 @@ export class Indicator {
       state: this.state,
       index: plot.key ? this.#index.get(plot.key) : null,
       array: plot.key ? this.#array(plot.key) : null,
+      style: this.styles[plot.key] ?? {},
       color: (c) => resolveColor(this.chart ? this.chart.theme : {}, c),
       format: (val) => this.format(val),
       tickSize: 10 ** -(this.chart ? this.chart.main.precision : 2),
@@ -309,7 +323,7 @@ export class Indicator {
 
   /** Legend values. */
   legend(i, theme) {
-    if (this.def.legend) return this.def.legend(this.#ctx, i, theme, this.#self({}));
+    if (this.def.legend) return this.def.legend(this.#ctx, i, theme, this.#self(this.def.plots[0] ?? {}));
     const items = [];
     const n = this.data ? this.data.length : 0;
     for (const plot of this.def.plots) {
@@ -335,6 +349,10 @@ export class Indicator {
     if (!n) return [];
     const res = [];
     for (const plot of this.def.plots) {
+      if (plot.type === 'custom' && plot.last) {
+        const own = plot.last(this.#ctx, this.#self(plot), theme);
+        if (own) res.push(own);
+      }
       if (plot.type !== 'line' || (this.styles[plot.key]?.axisLabel ?? plot.axisLabel) === false || this.#offset(plot) !== 0) continue;
       const val = this.out[plot.key][n - 1];
       if (val === val) res.push({ value: val, color: this.#color(plot, theme), line: false });
@@ -345,7 +363,7 @@ export class Indicator {
   /** For the settings dialog: plots whose color can be changed. */
   colorSlots(theme) {
     return this.def.plots
-      .filter((p) => p.type === 'line' || p.type === 'dots')
+      .filter((p) => p.type === 'line' || p.type === 'dots' || (p.type === 'custom' && p.colorable))
       .map((p) => ({ key: p.key, label: p.label ? t(p.label) : p.key, color: this.#color(p, theme) }));
   }
 
@@ -354,6 +372,8 @@ export class Indicator {
   }
 
   serialize() {
-    return { id: this.def.id, inputs: { ...this.inputs }, styles: this.styles, visible: this.visible };
+    // Inputs of type 'data' hold the host's own values, which are not settings.
+    const inputs = Object.fromEntries(Object.entries(this.inputs).filter(([key]) => this.def.inputs?.[key]?.type !== 'data'));
+    return { id: this.def.id, inputs, styles: this.styles, visible: this.visible };
   }
 }

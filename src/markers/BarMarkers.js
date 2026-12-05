@@ -74,6 +74,19 @@ export class BarMarkers {
   #interval = 0;
   #stale = true;
   #layout = [];
+  #until = Infinity;
+
+  /** Markers at or after this time are not shown (Infinity, the default, shows all). A replay sets it to its horizon. */
+  get until() {
+    return this.#until;
+  }
+
+  set until(time) {
+    time = time === time && time !== null && time !== undefined ? Number(time) : Infinity;
+    if (time === this.#until) return;
+    this.#until = time;
+    this.chart.invalidate();
+  }
   #pointer = null;
 
   /** The entries as they were passed in. */
@@ -168,7 +181,7 @@ export class BarMarkers {
     ctx.textAlign = 'center';
     for (let k = lowerBound(list, from - 1, (m) => m.index); k < list.length && list[k].index <= to + 1; k++) {
       const m = list[k];
-      if (m.index !== m.index || m.index < 0 || m.index >= n) continue;
+      if (m.index !== m.index || m.index < 0 || m.index >= n || !(m.time < this.#until)) continue;
       const key = `${m.index}|${m.above}`;
       const level = stacked.get(key) ?? 0;
       stacked.set(key, level + 1);

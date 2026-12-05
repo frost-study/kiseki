@@ -1,4 +1,5 @@
 import { linearTicks, niceStep } from '../core/PriceScale.js';
+import { offsetAt, wallToUtc } from '../core/timezone.js';
 
 /**
  * Scales for figures. Pure: no DOM.
@@ -38,7 +39,7 @@ export function linearScale({ domain, range, reverse = false, type = 'linear' })
 
 /**
  * A scale on time (UNIX milliseconds). Ticks fall on whole days or on the first day of a month (see `timeTicks`).
- * `utcOffset` (ms) shifts the calendar used for ticks, like the chart's own `utcOffset`.
+ * `utcOffset` is the calendar used for ticks: a fixed offset (ms) or a TimeZone, like the chart's own time zone.
  */
 export function timeScale({ domain, range, reverse = false, utcOffset = 0 }) {
   const s = linearScale({ domain, range, reverse, type: 'time' });
@@ -100,22 +101,23 @@ export function timeTicks(lo, hi, count, utcOffset = 0) {
     if (count === 1) return [lo];
     return Array.from({ length: count }, (_, i) => lo + (span * i) / (count - 1));
   }
-  const day = (t) => Math.floor((t + utcOffset) / DAY);
+  const wall = (t) => t + offsetAt(utcOffset, t);
+  const day = (t) => Math.floor(wall(t) / DAY);
   if (span < 62 * DAY) {
     if (count === 1) return [lo];
     // whole days inside [lo, hi]: the first one on or after lo, the last one on or before hi
-    const a = Math.ceil((lo + utcOffset) / DAY);
+    const a = Math.ceil(wall(lo) / DAY);
     const b = day(hi);
     if (b < a) return [lo];
     const days = new Set(Array.from({ length: count }, (_, i) => Math.round(a + ((b - a) * i) / (count - 1))));
-    return [...days].map((d) => d * DAY - utcOffset);
+    return [...days].map((d) => wallToUtc(utcOffset, d * DAY));
   }
-  const first = new Date(lo + utcOffset);
+  const first = new Date(wall(lo));
   const monthIndex = first.getUTCFullYear() * 12 + first.getUTCMonth();
   for (const k of MONTH_STEPS) {
     const out = [];
     for (let idx = Math.ceil(monthIndex / k) * k; ; idx += k) {
-      const t = Date.UTC(Math.floor(idx / 12), idx % 12, 1) - utcOffset;
+      const t = wallToUtc(utcOffset, Date.UTC(Math.floor(idx / 12), idx % 12, 1));
       if (t > hi) break;
       if (t >= lo) out.push(t);
     }

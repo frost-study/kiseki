@@ -3,9 +3,11 @@
 A dependency-free canvas charting engine and a set of embeddable chart widgets.
 Candlesticks, lines and raw tick data are all drawn by the same machinery, and it stays fast with millions of points.
 
-- **No dependencies** — plain ES modules, no build step, no third-party code at runtime or in development
-- **Embeddable** — four widgets you can drop into any page with one script tag
+- **No dependencies** — plain ES modules that run as they are, no third-party code at runtime or in development
+- **Replay** — step or play through the past, tick by tick, with every bar exactly as it stood at that moment
+- **Embeddable** — five widgets you can drop into any page with one script tag
 - **Extensible** — chart types, indicators and drawing tools are all plugins registered through one small API
+- **Typed** — type definitions for the whole public API, and a single-file build for hosts that want one
 - **English and Japanese UI**
 
 **Live demo:** [the chart](https://frost-study.github.io/kiseki/) ·
@@ -37,6 +39,7 @@ Load one script and write a tag. The gallery page (`widgets.html`) lets you chan
 <script type="module" src="https://your.host/embed.js"></script>
 
 <kiseki-ribbon symbols="MYTH/USD,FABLE,AUR/JPY" target=".follow"></kiseki-ribbon>
+<kiseki-heatmap symbols="MYTH/USD,FABLE,AUR/JPY,NOVA" target=".follow"></kiseki-heatmap>
 <kiseki-price-card symbol="FABLE" range="1M" style="width: 320px"></kiseki-price-card>
 <kiseki-summary class="follow" symbols="MYTH/USD,FABLE" range="3M"></kiseki-summary>
 <kiseki-chart class="follow" symbol="FABLE" timeframe="1h" style="height: 520px"></kiseki-chart>
@@ -44,18 +47,22 @@ Load one script and write a tag. The gallery page (`widgets.html`) lets you chan
 
 | Tag | What it shows | Main attributes |
 |---|---|---|
-| `kiseki-chart` | The full chart: timeframes, chart types, indicators, drawing tools | `symbol` `timeframe` `type` `indicators` `hide` (`mast` `strip` `dock` `brand`) `symbol-change` `persist` `sample-trades` |
+| `kiseki-chart` | The full chart: timeframes, chart types, indicators, drawing tools | `symbol` `timeframe` `type` `indicators` `hide` (`mast` `strip` `dock` `brand`) `symbol-change` `persist` `sample-trades` `replay` |
 | `kiseki-summary` | Price, change over a period, a chart, and the period high / low / spread / volume. Several symbols become tabs | `symbols` `range` `type` |
 | `kiseki-price-card` | A card with the price and a small chart, plus a bar showing where the price sits in the period range | `symbol` `range` |
 | `kiseki-ribbon` | A scrolling strip of prices and daily changes with tiny sparklines | `symbols` `speed` `mode="static"` `target` |
+| `kiseki-heatmap` | Every symbol as a tile, sized by what it trades and shaded by how far it moved today | `symbols` `size` (`turnover` / `equal`) `scale` `target` |
 
-Common attributes: `theme` (`light` / `dark` / `auto`), `scheme` (candle colors), `lang` (`en` / `ja`), `live="false"`.
+Common attributes: `theme` (`light` / `dark` / `auto`), `scheme` (candle colors), `lang` (`en` / `ja`), `time-zone`
+(an IANA name such as `America/New_York`; the device's zone by default), `live="false"`.
 
 - **Styles never mix.** Every widget renders inside a Shadow DOM, so host-page CSS and widget CSS cannot affect each other.
   [examples/embed-host.html](examples/embed-host.html) shows the widgets on a page with deliberately aggressive CSS.
 - **Sizing** is ordinary CSS `width` / `height`. Layouts adapt to the widget's own width, not the viewport.
-- **Linking.** Elements matched by the price ribbon's `target` selector get their `symbol` attribute set when a symbol is clicked.
-  A `kiseki:symbol` event is dispatched as well.
+- **Linking.** Elements matched by the `target` selector of a ribbon or a heatmap get their `symbol` attribute set when a symbol
+  is chosen. A `kiseki:symbol` event is dispatched as well.
+- **Keyboard and screen readers.** The heatmap's tiles are drawn on a canvas, but each has a real button over it: Tab reaches
+  the map, the arrow keys move to the neighbouring tile, and every tile is read out with its price and change.
 - **Scrolling is never hijacked.** The summary and price card do not intercept the wheel or touch scrolling.
 - **Motion can be stopped.** The ribbon pauses on hover, on keyboard focus, and with its button, and does not move at all when the
   OS asks for reduced motion. Direction is shown with ▲▼ as well as color.
@@ -66,6 +73,19 @@ Common attributes: `theme` (`light` / `dark` / `auto`), `scheme` (candle colors)
 
 To load the widgets from another origin, serve `embed.js` and `src/` with CORS enabled (the bundled dev server does).
 
+### One file, and types
+
+The source runs as it is, one request per module. `npm run build` also writes two single files into `dist/`, with the
+project's own small bundler ([tools/bundle.mjs](tools/bundle.mjs), nothing to install): `kiseki-embed.js` (the widgets;
+loading it registers the tags) and `kiseki-chart.js` (the engine). They are not minified, so they read like the source;
+the engine is about 130 kB gzipped. [examples/single-file.html](examples/single-file.html) runs on one of them, and the
+live demo serves both under `dist/`.
+
+Type definitions are written by hand and sit next to what they describe: [src/index.d.ts](src/index.d.ts) for the engine and
+[src/widgets/index.d.ts](src/widgets/index.d.ts) (with `embed.d.ts`) for the widgets, so
+`import { Chart } from './src/index.js'` is typed in TypeScript and in editors that check JavaScript. A test fails when a
+name is exported without a declaration.
+
 ## Features
 
 - **10 chart types** — candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns
@@ -74,11 +94,15 @@ To load the widgets from another origin, serve `embed.js` and `src/` with CORS e
   volume heatmap, RSI, MACD, Stochastic, ATR, OBV
 - **9 drawing tools** — trend line, ray, extended line, horizontal / vertical line, rectangle, parallel channel,
   Fibonacci retracement, measure
+- **Replay** — pick a moment and the chart ends there; play on tick by tick at any speed, or step bar by bar, forward and back
 - **Trade markers** — entries and exits at their exact time and price, with the result of each round trip, plus price lines
-  for levels such as an average cost
+  for levels such as an average cost, which can be made draggable (a stop, a target, an alert)
+- **Comparison** — other symbols overlaid on the main series, rebased to where the view begins
+- **Time zones** — any IANA zone, with summer time followed; daily, weekly and monthly bars are cut by that zone's calendar
+- **History on demand** — older bars are loaded as the view nears the first one
 - Multiple panes (drag the borders to resize), log and percent scales, two themes (Paper and Ink), three candle color schemes
 - Live updates, CSV import by drag and drop (quoted cells, thousands separators and Shift_JIS files are handled), image export,
-  automatic saving of settings and drawings
+  undo and redo for drawings, automatic saving of settings and drawings
 
 ## Built for millions of points
 
@@ -114,6 +138,50 @@ Headless Chrome 159 on an Apple M4 (10 cores), chart about 1090 × 420 CSS px at
 Only loading grows with the data; a frame costs about the same at ten thousand points as at ten million.
 The time the GPU spends rasterizing is not on this clock, and a visible window can differ from headless, so read the numbers
 as a shape rather than a promise. In the demo, add `?ticks=3000000` to the URL to change how many ticks are synthesized.
+
+### Compared with other libraries
+
+`node tools/compare.mjs` gives Kiseki and four other open-source libraries the same synthetic data, the same box and the
+same steps, one after another in headless Chrome, and prints these tables. A figure is the main-thread time one step costs
+in ms (median / 95th percentile): the library's own call, the microtasks it leaves behind and every animation-frame callback
+that runs before the next step. **Load** is the call that sets the data plus the first frame, **zoomed out** shows every
+point and shifts the view by one bar a frame, **panning** moves a 150-bar view, **live tick** changes the last bar.
+Every library draws only the series (no volume, no indicators), with animation and interaction off.
+
+**Candles, 100,000 points**
+
+| Library | Load (ms) | Zoomed out | Panning | Live tick |
+|---|--:|--:|--:|--:|
+| Kiseki | 5.5 | 0.6 / 1.3 | 0.6 / 0.9 | 0.8 / 1.1 |
+| Lightweight Charts 5.3.0 | 87.3 | 1.3 / 1.6 | 1.4 / 2.0 | 17.1 / 25.2 |
+| KLineChart 10.1.1 | 169 | — | 0.6 / 2.5 | 1.5 / 2.3 |
+| Apache ECharts 6.1.0 | 72.3 | 4.5 / 5.6 | 2.9 / 4.4 | 26.7 / 39.4 |
+
+**Candles, 1,000,000 points**
+
+| Library | Load (ms) | Zoomed out | Panning | Live tick |
+|---|--:|--:|--:|--:|
+| Kiseki | 29.5 | 1.8 / 2.3 | 0.7 / 1.0 | 0.8 / 1.1 |
+| Lightweight Charts 5.3.0 | 540 | 2.5 / 3.3 | 1.9 / 2.6 | 196 / 342 |
+| KLineChart 10.1.1 | 1770 | — | 0.8 / 2.6 | 1.0 / 2.7 |
+| Apache ECharts 6.1.0 | 277 | 10.1 / 11.6 | 3.8 / 5.8 | 282 / 405 |
+
+**Line, 1,000,000 points**
+
+| Library | Load (ms) | Zoomed out | Panning | Live tick |
+|---|--:|--:|--:|--:|
+| Kiseki | 30.4 | 0.9 / 1.5 | 0.7 / 1.0 | 0.5 / 0.7 |
+| Lightweight Charts 5.3.0 | 494 | 1.0 / 1.3 | 1.1 / 1.6 | 145 / 252 |
+| Apache ECharts 6.1.0 | 217 | 11.9 / 13.6 | 3.6 / 4.5 | 190 / 209 |
+| uPlot 1.6.32 | 12.3 | 7.4 / 8.0 | 0.5 / 0.6 | 0.2 / 0.5 |
+
+Same machine and browser as above (chart 1086 × 418 CSS px). A dash: KLineChart draws a bar at least one pixel wide, so it
+shows at most about a thousand bars at once. uPlot loads a line faster and updates it faster; it has no candlesticks.
+Read the tables as orders of magnitude, on one machine, for one way of using each library (the one its documentation shows
+for a large series; see [tools/compare/compare.js](tools/compare/compare.js)), and run them yourself before relying on them.
+The comparison is the only thing in this repository that runs code from elsewhere: it fetches the other libraries from the
+jsDelivr CDN at those pinned versions, checked against a hash, when it is run. Nothing of them is kept, and the page is not
+part of the published site.
 
 Memory is roughly 8 bytes × (3 + number of indicator buffers) per point, so several indicators on top of millions of points
 can reach the browser's limits (a tab with 3 million points and five indicators, including Bollinger Bands and MACD, ran out of memory).
@@ -153,9 +221,79 @@ from a fixed value instead (which then always stays in the price range) and colo
 Display options for small, embedded views: `legend` `priceAxis` `timeAxis` `grid` `interactive` `crosshair` `priceLine`
 `rightOffset` `series`. `chart.fitTimeRange(from)` keeps the span from `from` to the latest bar fitted to the full width.
 
-Main API: `setData` `update` `append` `setType` `addIndicator` `removeIndicator` `updateIndicator` `setTheme` `setScaleMode`
-`showLastBars` `setVisibleTimeRange` `scrollToTime` `fitContent` `scrollToRealtime` `trades` `markers` `addPriceLine` `removePriceLine`
-`toCanvas` `serialize` `restore` `on(event, fn)`
+Main API: `setData` `update` `append` `prepend` `setHistoryLoader` `setType` `addIndicator` `removeIndicator` `updateIndicator`
+`addComparison` `setTheme` `setTimeZone` `setScaleMode` `showLastBars` `setVisibleTimeRange` `scrollToTime` `fitContent`
+`scrollToRealtime` `trades` `markers` `drawings` `addPriceLine` `removePriceLine` `toCanvas` `serialize` `restore` `on(event, fn)`
+
+### Replay
+
+`Replay` rebuilds the bars of a timeframe as they were at any moment of the past, from the finest data there is, and
+`ReplayPlayer` plays it on a chart. In the full chart widget it is the **Replay** button: click a bar to start there, then
+play, step, scrub or change the timeframe without losing the moment.
+
+```js
+import { Replay, ReplayPlayer } from './src/index.js';
+
+// Coarse old data first, fine recent data last (the same shape resample() takes). Ticks give tick-by-tick playback.
+const player = new ReplayPlayer(chart, { sources: [minuteBars, ticks], timeframe: '15m', speed: 4 });
+player.seek(Date.UTC(2026, 10, 25, 9, 30));   // the chart now ends there; the last bar is as it stood at 9:30
+player.play();                                // 4 bars a second; closed hours are not waited for
+player.pause().stepBar();                     // or by hand: step(rows), stepBar(), stepBarBack()
+player.on('time', ({ time, position, length }) => showClock(time));
+player.stop();                                // the chart gets back what it showed before
+
+// The engine alone has no clock and no DOM: use it for backtests or a UI of your own.
+const replay = new Replay({ sources: [ticks], timeframe: '5m' });
+replay.seek(time);
+replay.advanceTo(later, { append: (bar) => onNewBar(bar), update: (bar) => onChange(bar) });
+```
+
+- **No look-ahead.** The bars depend only on what had happened by the cursor: the forming bar has the open, high, low, close
+  and volume it had at that moment, not the ones it ended with. Seeking to a moment and stepping there give the same bars,
+  from either side, and with everything played the result equals `resample()` of the sources. The tests check all three.
+- **It is a live feed.** While playing, the chart is fed through `append` / `update` exactly as live data feeds it, so
+  indicators are calculated incrementally and nothing else needs to know a replay is on.
+- **Your trades appear when they happened.** `chart.trades` and `chart.markers` are cut at the replay's horizon: a fill shows
+  up when its time comes, and a round trip stays an open position until its exit. (`chart.trades.until = time` does the
+  same by hand; `tradesBefore(list, time)` filters a list of your own.)
+- **Pace** is in bars per second, so every timeframe plays at a watchable speed; a lull longer than a bar (a night, a
+  weekend) costs one bar's time. `player.tick(dt)` advances by hand for hosts with their own clock.
+
+### History on demand
+
+```js
+chart.setHistoryLoader(async ({ before, count }) => fetchBars({ before, count }));   // a BarData or an array of bars
+chart.on('history', ({ added, done }) => {});   // done: the loader returned nothing older
+```
+
+The loader is asked when the first bar comes within a screen of the left edge; what it returns is put in front with
+`chart.prepend(older)` (which can also be called directly). The view stays on the bars it showed, and drawings, trades and
+markers are kept by time, so nothing moves. Indicators are recalculated once per page. A feed can offer the same through
+an optional `older(symbol, timeframe, before, count)`; the demo shows it with `?page=500`.
+
+### Comparing symbols
+
+```js
+const nova = chart.addComparison(novaBars, { name: 'NOVA', color: 3 });   // returns the indicator
+chart.setScaleMode('percent');
+chart.updateComparison(nova, newerBars);
+chart.removeIndicator(nova);
+```
+
+The other series is drawn as a line that starts where the main series stands at the left edge of the view, so both are
+measured from the same point however far you scroll, and on the percent scale both read as change since then. The series
+are matched by time, so they need not share a calendar. In the widget it is the **Compare** menu.
+
+### Time zones
+
+```js
+const chart = new Chart(el, { timeZone: 'America/New_York' });   // an IANA name, an offset in ms, or nothing (the device's zone)
+chart.setTimeZone('Asia/Tokyo');
+```
+
+Summer time is followed: axis labels, the crosshair, day boundaries and session indicators such as VWAP use the zone's
+offset at each bar, and `bucketStart` / `resample` / `Replay` cut daily, weekly and monthly bars by its calendar (a day
+that is 23 or 25 hours long is still one bar). The offsets come from the browser's own `Intl` data.
 
 ### Trade markers and price lines
 
@@ -198,8 +336,11 @@ Also: `add(entry)` `remove(idOrEntry)` `clear()` `visible` `reveal(idOrEntry)` `
 Colors follow the candle scheme unless set. `side` also accepts `'in'` / `'out'`.
 `label` names a fill (it heads the details); `tag` is the short text printed beside the arrow instead (it defaults to `label`).
 On a touch screen a tapped marker keeps its details open until the next tap.
-`addPriceLine({ price, title, color, dash, width, axisLabel, autoscale, box })` returns the line for
+`addPriceLine({ price, title, color, dash, width, axisLabel, autoscale, box, draggable, min, max })` returns the line for
 `updatePriceLine` / `removePriceLine`.
+`draggable: true` lets the user drag the line (a stop, a target, an alert): the price snaps to the tick size, stays within
+`min` / `max`, and the price scale holds still meanwhile. `priceline:drag` is emitted while it moves and `priceline:change`
+once it is let go, both with `{ line, price, from }`.
 `autoscale: true` keeps the line in the price range; `autoscale: 'near'` does so only while the line is within one price
 range's height of the visible bars, so a target just above the highs is shown and one far away does not flatten the
 candles. `box: true` prints the title in a box at the right edge (surface color, the line's color as the border, plain text
@@ -353,7 +494,8 @@ seriesTypes.register(DotSeries);
 ### Drawing tools
 
 Give the number of points, how to draw, and how to hit-test. Points are stored as time and price, so drawings stay in place
-when the timeframe changes.
+when the timeframe changes. Every change to the drawings can be taken back: `chart.drawings.undo()` / `redo()`
+(Ctrl+Z / Ctrl+Shift+Z; `canUndo` and `canRedo` say whether there is anything to).
 
 ```js
 import { drawingTools, distToSegment } from './src/index.js';
@@ -386,6 +528,9 @@ t('{n} drawings removed', { n: 3 });           // → '3 件の描画を削除�
 The chart knows nothing about where data comes from. Provide an object shaped like the demo feed in
 [src/data/feed.js](src/data/feed.js) — `symbols`, `symbol(id)`, `timeframes(id)`, `history(id, tf)` and
 `subscribe(id, tf, onBar, history)` — and pass it to `setFeed()` to switch to real data.
+Two more methods are optional: `older(id, tf, before, count)` serves history in pages as the user scrolls back, and
+`replaySources(id, tf)` returns the finest data there is (coarse old bars first, ticks last) so that a replay runs tick by
+tick; without it the widget replays the bars it has. The `Feed` type in [src/index.d.ts](src/index.d.ts) spells it out.
 
 ## Design
 
@@ -412,23 +557,28 @@ src/
   drawings/    drawing tools
   trades/      trade markers (entries and exits at their exact time and price)
   markers/     markers on bars (pins, dividends, events)
+  replay/      the past as it was: the replay engine and the player that drives a chart with it
   figures/     charts that are not bar-indexed time series (sparkline, plots composed from marks)
   data/        timeframe aggregation, synthetic data, CSV
-  widgets/     embeddable widgets (full chart, summary, price card, price ribbon)
+  widgets/     embeddable widgets (full chart, summary, price card, price ribbon, heatmap)
   ui/          entry points of the demo page, the widget gallery and the benchmark
 embed.js       entry point for embedding (loading it registers the <kiseki-…> tags)
 embed.html     page for iframe embedding
 bench.html     benchmark page
-examples/      plugin examples, an example host page, and a trade marker example
+examples/      plugin examples, an example host page, a trade marker example, a page on the single-file build
 test/          unit tests
-tools/         dev server, screenshot and benchmark runners, the in-browser randomized stress test
+tools/         dev server, the single-file bundler, screenshot and benchmark runners, the comparison with other
+               libraries, the in-browser randomized stress test
+dist/          single-file builds, made by `npm run build` (not in the repository)
 ```
 
 ## Testing
 
 - `npm test` runs the unit tests. Besides the LOD index, scales, aggregation, CSV parsing and trade marker placement, they
   check for every indicator that bar-by-bar incremental results equal a full recalculation, and that values match
-  independently written naive implementations.
+  independently written naive implementations. For the replay they check that it never looks ahead, that seeking and
+  stepping agree, and that it ends on exactly what `resample()` gives; for time zones, the days on which the clocks change.
+  The type definitions and the single-file builds are checked against what the modules really export.
 - **Randomized stress test** — with the demo page open, run
   `(await import('/tools/fuzz.browser.js')).run({ steps: 500, seed: 1 })` in the console. It calls the public API in random order
   with extreme values and looks for exceptions and inconsistent state. Auto-saving is paused while it runs; reload afterwards.
@@ -442,6 +592,10 @@ tools/         dev server, screenshot and benchmark runners, the in-browser rand
 | Drag the price or time axis | Rescale (double-click to reset) |
 | ← → / ↑ ↓ / Home / End | Pan / zoom / oldest / latest |
 | Esc / Delete | Cancel drawing / remove the selected drawing |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo a change to the drawings |
+| Drag a draggable price line | Move it (snaps to the tick size) |
+| Replay: click a bar | Start the replay there |
+| Replay: Space / `.` / `,` | Play or pause / one bar forward / one bar back |
 | Point at / tap a trade marker | Exact price, time and result |
 | Point at / tap a bar marker | `marker:hover` / `marker:click` for the host |
 

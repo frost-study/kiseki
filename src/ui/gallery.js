@@ -1,5 +1,5 @@
 /**
- * Widget gallery page. All four widgets run live; change their settings and copy the code to paste.
+ * Widget gallery page. All five widgets run live; change their settings and copy the code to paste.
  * The page is ordinary HTML and the widgets are just <kiseki-…> tags
  * (exactly how they are used on a host page).
  */
@@ -19,6 +19,11 @@ addMessages('ja', {
   'Price ribbon': 'プライスリボン',
   'A moving strip of prices and daily changes. Hover or press the button on the right to pause; click a symbol to switch the summary and chart below.': '現在値と前日比が横に流れる帯。マウスを載せるか右端のボタンで止まり、銘柄を押すと下のサマリーとチャートが切り替わります。',
   'Price card': '価格カード',
+  'Heatmap': 'ヒートマップ',
+  'Every symbol as a tile: its size is what traded on the last full day, its shade the daily change. Reach the tiles with Tab and the arrow keys; choosing one switches the summary and chart below.': '銘柄を 1 枚ずつのタイルで表示します。大きさは直近 1 日の売買代金、濃さは前日比です。Tab と矢印キーでタイルを移動でき、選ぶと下のサマリーとチャートが切り替わります。',
+  'Tile size': 'タイルの大きさ',
+  'By turnover': '売買代金',
+  'Equal': '均等',
   'A card with the price, the change over a period, and a small chart. Hover the chart to read past values; the bar underneath shows where the price sits between the period low and high.': '現在値・期間の変化・小さなチャートのカード。チャートに触れるとその時点の値が読め、下の帯で「期間の安値〜高値のどこにいるか」が分かります。',
   'Summary': 'サマリー',
   'A chart with selectable periods plus the period high, low, spread and volume. Multiple symbols become tabs.': '期間を切り替えられるチャートと、期間の高値・安値・値幅・出来高。複数の銘柄はタブで切り替えます。',
@@ -94,6 +99,18 @@ const SECTIONS = [
       { attr: 'symbols', label: 'Symbols', kind: 'symbols' },
       { attr: 'speed', label: 'Speed', kind: 'select', options: [['20', 'Slower'], ['40', 'Normal'], ['90', 'Faster']] },
       { attr: 'mode', label: 'Motion', kind: 'select', options: [['', 'Scrolling'], ['static', 'Static (laid out in a row)']] },
+    ],
+  },
+  {
+    id: 'heatmap',
+    title: 'Heatmap',
+    lead: 'Every symbol as a tile: its size is what traded on the last full day, its shade the daily change. Reach the tiles with Tab and the arrow keys; choosing one switches the summary and chart below.',
+    size: [null, 240],
+    values: { symbols: symbols.join(','), size: 'turnover', target: '.linked' },
+    omit: ['target'],
+    controls: [
+      { attr: 'symbols', label: 'Symbols', kind: 'symbols' },
+      { attr: 'size', label: 'Tile size', kind: 'select', options: [['turnover', 'By turnover'], ['equal', 'Equal']] },
     ],
   },
   {

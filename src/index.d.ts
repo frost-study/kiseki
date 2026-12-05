@@ -1,0 +1,1082 @@
+/**
+ * Types of Kiseki Chart's public API (the names exported from `src/index.js`).
+ *
+ * Written by hand: the code is plain JavaScript and has no build step. `test/types.test.js` checks that every
+ * exported name is declared here. Members that only the engine itself uses are left out.
+ */
+
+/* ───────────── Basics ───────────── */
+
+/** UNIX time in milliseconds. */
+export type Time = number;
+
+export interface Bar {
+  time: Time;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
+
+/** A color: a CSS color, an index into the theme's categorical palette, or a role name ('up', 'down', 'accent', …). */
+export type ColorLike = string | number;
+
+/** A time zone: a fixed offset from UTC in ms, or a TimeZone (an IANA zone, summer time included). */
+export type Zone = number | TimeZone;
+
+export class EventEmitter {
+  /** @returns a function that removes the handler */
+  on(type: string, fn: (payload: any) => void): () => void;
+  off(type: string, fn: (payload: any) => void): void;
+  emit(type: string, payload?: any): void;
+}
+
+/* ───────────── Data ───────────── */
+
+/** Bars in columns: every column is a Float64Array. With `aliased`, open / high / low / close are one array (ticks). */
+export class BarData {
+  constructor(capacity?: number, options?: { aliased?: boolean });
+  /** Tick data: one price column shared by open, high, low and close. */
+  static ticks(capacity?: number): BarData;
+  static from(rows: Bar[]): BarData;
+  length: number;
+  capacity: number;
+  readonly aliased: boolean;
+  time: Float64Array;
+  open: Float64Array;
+  high: Float64Array;
+  low: Float64Array;
+  close: Float64Array;
+  volume: Float64Array;
+  ensure(n: number): void;
+  push(time: Time, open: number, high: number, low: number, close: number, volume?: number): void;
+  setLast(open: number, high: number, low: number, close: number, volume: number): void;
+  /** Keep the first n bars. */
+  truncate(n: number): void;
+  /** Put the first `count` bars of `older` in front (history loaded later). Returns how many were added. */
+  prepend(older: BarData, count?: number): number;
+  slice(from?: number, to?: number): BarData;
+  /** Say that bars from index `from` on were changed in place. */
+  touch(from: number): void;
+  bar(i: number): Bar;
+  isUp(i: number): boolean;
+  readonly lastTime: Time;
+  /** Index of the first bar with a time at or after t. */
+  lowerBound(t: Time): number;
+  /** Typical distance between bars in ms. */
+  readonly interval: number;
+  minmax(): MinMaxIndex;
+  range(a: number, b: number): { min: number; max: number };
+  clone(): BarData;
+}
+
+/** A pyramid of min / max over blocks of 16, 256, … values. */
+export class MinMaxIndex {
+  n: number;
+  levels: MinMaxLevel[];
+  update(lo: ArrayLike<number>, hi: ArrayLike<number>, from: number, n: number): void;
+  query(lo: ArrayLike<number>, hi: ArrayLike<number>, from: number, to: number): { min: number; max: number };
+  forEachAbove(hi: ArrayLike<number>, from: number, to: number, threshold: number, cb: (index: number) => void): void;
+  /** Coarsest level whose block size is at most maxSize; null if there is none. */
+  pick(maxSize: number): MinMaxLevel | null;
+}
+
+export interface MinMaxLevel {
+  min: Float64Array;
+  max: Float64Array;
+  len: number;
+  /** Values per block. */
+  size: number;
+}
+
+export interface Timeframe {
+  id: string;
+  label: { ja: string; en: string };
+  short: { ja: string; en: string };
+  group: { ja: string; en: string };
+  /** One bar per N ticks (1 is raw ticks). */
+  ticks?: number;
+  /** Fixed-length bucket in ms (nominal for weeks and months). */
+  ms?: number;
+  unit?: 'week' | 'month';
+}
+
+export const TIMEFRAMES: Timeframe[];
+export const timeframeById: Map<string, Timeframe>;
+/** Start of the bucket that t belongs to. Days, weeks and months follow the calendar of `zone`. */
+export function bucketStart(t: Time, tf: Timeframe, zone?: Zone): Time;
+/** Start of the bucket after the one that starts at `start`. */
+export function nextBucket(start: Time, tf: Timeframe, zone?: Zone): Time;
+/** Aggregate finer data (a list of BarData in time order) into time buckets. */
+export function resample(sources: BarData[], tf: Timeframe, zone?: Zone): BarData;
+export function aggregateTicks(ticks: BarData, count: number): BarData;
+
+export class Aggregator {
+  constructor(tf: Timeframe, zone?: Zone, last?: Bar | null, filled?: number);
+  bar: Bar | null;
+  add(time: Time, price: number, size: number): { bar: Bar; isNew: boolean };
+}
+
+export function decodeText(buffer: ArrayBuffer | Uint8Array): string;
+export function parseCsv(text: string): { data: BarData; precision: number };
+
+export interface SymbolInfo {
+  id: string;
+  /** Plain text, or per-language values such as { en, ja }. */
+  description?: string | { [lang: string]: string };
+  precision?: number;
+  /** No live updates (an imported file). */
+  static?: boolean;
+  [key: string]: any;
+}
+
+/**
+ * Where data comes from. `older` and `replaySources` are optional: with `older` the chart loads earlier history when
+ * the view nears the first bar, and with `replaySources` a replay is exact down to the finest data there is.
+ */
+export interface Feed {
+  symbols: SymbolInfo[];
+  symbol(id: string): SymbolInfo | undefined;
+  /** Ids of the timeframes available for a symbol. */
+  timeframes(id: string): string[];
+  history(id: string, tf: string): BarData | Promise<BarData>;
+  /** Live updates through onBar(bar, isNew). Returns a function that unsubscribes. */
+  subscribe(id: string, tf: string, onBar: (bar: Bar, isNew: boolean) => void, history: BarData): () => void;
+  /** Bars older than `before` (about `count` of them); empty when there are no more. */
+  older?(id: string, tf: string, before: Time, count: number): BarData | Bar[] | Promise<BarData | Bar[]>;
+  /** The finest data there is, in time order (coarse old data first), for replaying tick by tick. */
+  replaySources?(id: string, tf: string): BarData[] | Promise<BarData[]>;
+}
+
+export const DEMO_SYMBOLS: SymbolInfo[];
+export class DemoFeed implements Feed {
+  constructor(options?: { utcOffset?: Zone; ticks?: number; fineDays?: number; page?: number });
+  symbols: SymbolInfo[];
+  symbol(id: string): SymbolInfo | undefined;
+  timeframes(id: string): string[];
+  history(id: string, tf: string): Promise<BarData>;
+  subscribe(id: string, tf: string, onBar: (bar: Bar, isNew: boolean) => void, history: BarData): () => void;
+  older(id: string, tf: string, before: Time, count: number): Promise<BarData>;
+  replaySources(id: string, tf: string): BarData[];
+}
+
+export function sampleTrades(
+  data: BarData,
+  options?: { bars?: number; fast?: number; slow?: number; precision?: number; seed?: number },
+): TradeInput[];
+
+/* ───────────── Time zones ───────────── */
+
+export class TimeZone {
+  constructor(id: string);
+  readonly id: string;
+  /** Offset from UTC in ms at the instant t. */
+  offsetAt(t: Time): number;
+}
+/** The zone with this IANA name (cached). Throws a RangeError for a name the runtime does not know. */
+export function timeZone(id: string): TimeZone;
+/** The device's zone. */
+export function localZone(): Zone;
+/** An IANA name, an offset in ms, a TimeZone or nothing (the device's zone) → a zone. */
+export function resolveZone(zone?: string | Zone | null): Zone;
+export function offsetAt(zone: Zone, t: Time): number;
+/** The instant at which the zone's wall clock shows `wall` (a wall-clock time written as if it were UTC). */
+export function wallToUtc(zone: Zone, wall: number): Time;
+export function startOfDay(zone: Zone, t: Time): Time;
+
+/* ───────────── Scales ───────────── */
+
+export class TimeScale {
+  barSpacing: number;
+  rightIndex: number;
+  width: number;
+  n: number;
+  maxSpacing: number;
+  rightOffset: number;
+  data: BarData | null;
+  readonly minSpacing: number;
+  readonly realtimeIndex: number;
+  readonly atRealtime: boolean;
+  x(i: number): number;
+  indexAt(x: number): number;
+  /** Visible index range [from, to]: fractional, not clamped to the data. */
+  visibleRange(): [number, number];
+  zoomAt(x: number, factor: number): void;
+  scrollPx(dx: number): void;
+  clamp(): void;
+  timeToIndex(t: Time): number;
+  indexToTime(i: number): Time;
+}
+
+export type ScaleMode = 'linear' | 'log' | 'percent';
+
+export class PriceScale {
+  constructor(options?: { top?: number; bottom?: number; visible?: boolean });
+  /** Lowest and highest value shown. */
+  lo: number;
+  hi: number;
+  /** Follow the visible values (turned off while the user rescales by hand). */
+  auto: boolean;
+  mode: ScaleMode;
+  visible: boolean;
+  format: (value: number) => string;
+  formatTicks: ((values: number[]) => string[] | null | undefined) | null;
+  minStep: number;
+  y(value: number): number;
+  value(y: number): number;
+  fit(min: number, max: number): void;
+  zoom(factor: number): void;
+  pan(dy: number): void;
+  setMode(mode: ScaleMode): void;
+  setHeight(h: number): void;
+  label(value: number): string;
+  ticks(minGap?: number): { y: number; value: number; label: string }[];
+}
+
+export function niceStep(range: number, maxTicks: number): number;
+export function linearTicks(lo: number, hi: number, maxTicks: number, minStep?: number): number[];
+
+/* ───────────── Themes, formats, words ───────────── */
+
+export interface Theme {
+  name: string;
+  scheme: string | { up: string; down: string };
+  up: string;
+  down: string;
+  accent: string;
+  palette: string[];
+  [role: string]: any;
+}
+
+export const themes: Record<string, Theme>;
+export const candleSchemes: Record<string, { up: string; down: string; [key: string]: any }>;
+export function resolveTheme(theme?: string | Partial<Theme>, scheme?: string | { up: string; down: string }): Theme;
+export function resolveColor(theme: Theme, color: ColorLike): string;
+export function withAlpha(color: string, alpha: number): string;
+
+export namespace format {
+  function formatPrice(v: number, precision?: number): string;
+  function formatCompact(v: number): string;
+  function formatPercent(v: number, digits?: number): string;
+  function formatSigned(v: number, precision?: number): string;
+  /** Wall-clock parts in a zone (`mo` is 1 to 12, `wd` 0 for Sunday). */
+  function dateParts(t: Time, zone?: Zone): { y: number; mo: number; d: number; wd: number; h: number; mi: number; s: number; ms: number };
+  function formatDateTime(t: Time, zone: Zone, interval: number): string;
+  function formatMark(t: Time, zone: Zone, level: number): string;
+  function formatDuration(ms: number): string;
+}
+
+export function t(text: string | { [lang: string]: string }, params?: Record<string, string | number>): string;
+/** Returns the language now in use ('en' when there are no messages for `lang`). */
+export function setLocale(lang: string): string;
+export function getLocale(): string;
+export function addMessages(lang: string, map: Record<string, string>): void;
+
+/* ───────────── Drawing primitives (for series and custom plots) ───────────── */
+
+/** What a series or a custom plot draws with: the canvas, the visible bars and how to place them. */
+export interface View {
+  ctx: CanvasRenderingContext2D;
+  theme: Theme;
+  /** Visible bar indices [a, b). */
+  a: number;
+  b: number;
+  x(index: number): number;
+  y(value: number): number;
+  barSpacing: number;
+  width: number;
+  height: number;
+  [key: string]: any;
+}
+
+export namespace plots {
+  function traceLine(v: View, arr: ArrayLike<number>, n: number, offset?: number, index?: MinMaxIndex | null, step?: boolean): void;
+  function strokeLine(
+    v: View,
+    arr: ArrayLike<number>,
+    n: number,
+    options?: { color?: string; width?: number; dash?: number[] | null; offset?: number; index?: MinMaxIndex | null; step?: boolean },
+  ): void;
+  function fillArea(
+    v: View,
+    arr: ArrayLike<number>,
+    n: number,
+    baseY: number,
+    fillStyle: string | CanvasGradient | CanvasPattern,
+    options?: { offset?: number; index?: MinMaxIndex | null; step?: boolean },
+  ): void;
+  function fillBand(v: View, a: ArrayLike<number>, b: ArrayLike<number>, n: number, fillStyle: string, offset?: number): void;
+  function fillCloud(v: View, a: ArrayLike<number>, b: ArrayLike<number>, n: number, colorAbove: string, colorBelow: string, offset?: number): void;
+  function drawColumns(
+    v: View,
+    arr: ArrayLike<number>,
+    n: number,
+    options: {
+      base?: number;
+      baseY?: number | null;
+      colors: string[];
+      colorOf?: ((i: number) => number) | null;
+      index?: MinMaxIndex | null;
+      offset?: number;
+      ratio?: number;
+    },
+  ): void;
+  function drawDots(v: View, arr: ArrayLike<number>, n: number, color: string, radius?: number, offset?: number): void;
+  function conflatedOhlc(v: View, data: BarData, up: string, down: string): void;
+}
+
+/** Resumable math: each function fills out[from..n-1] and may read what is before `from`. */
+export namespace math {
+  type Src = ArrayLike<number>;
+  type Out = Float64Array | number[];
+  function sma(src: Src, len: number, out: Out, from: number, n: number): void;
+  function ema(src: Src, len: number, out: Out, from: number, n: number, alpha?: number): void;
+  function rma(src: Src, len: number, out: Out, from: number, n: number): void;
+  function wma(src: Src, len: number, out: Out, from: number, n: number): void;
+  function stdev(src: Src, len: number, out: Out, from: number, n: number): void;
+  function highest(src: Src, len: number, out: Out, from: number, n: number): void;
+  function lowest(src: Src, len: number, out: Out, from: number, n: number): void;
+  function midpoint(high: Src, low: Src, len: number, out: Out, from: number, n: number): void;
+  function trueRange(data: BarData, out: Out, from: number, n: number): void;
+}
+
+/* ───────────── Registries ───────────── */
+
+export class Registry<T = any> {
+  constructor(kind: string);
+  register(def: T): T;
+  get(id: string): T;
+  has(id: string): boolean;
+  list(): T[];
+}
+
+export const seriesTypes: Registry<typeof Series>;
+export const indicators: Registry<IndicatorDefinition>;
+export const drawingTools: Registry<DrawingTool>;
+export const figureTypes: Registry<typeof Figure>;
+export const markTypes: Registry<MarkType>;
+
+/* ───────────── Series ───────────── */
+
+/** A chart type. Extend it, implement `draw(view)` and register the class in `seriesTypes`. */
+export class Series {
+  static id: string;
+  static label: string;
+  static icon: string;
+  static defaults: Record<string, any>;
+  static ohlc: boolean;
+  constructor(options?: Record<string, any>);
+  options: Record<string, any>;
+  data: BarData;
+  chart: Chart | null;
+  readonly title: string;
+  draw(view: View): void;
+  setData(data: BarData): void;
+  update(from: number): void;
+  range(a: number, b: number): { min: number; max: number };
+  format(value: number): string;
+}
+
+/* ───────────── Indicators ───────────── */
+
+export interface IndicatorInput {
+  type: 'int' | 'float' | 'bool' | 'source' | 'select' | 'data' | (string & {});
+  label?: string;
+  default?: any;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: (string | { value: string; label: string })[];
+  inTitle?: boolean;
+}
+
+export interface CalcContext {
+  data: BarData;
+  /** Number of bars. */
+  n: number;
+  /** First bar to calculate; everything before it still holds the previous results. */
+  from: number;
+  inputs: Record<string, any>;
+  out: Record<string, Float64Array>;
+  src: Float64Array;
+  /** The chart's time zone; read it with offsetAt(zone, time). */
+  zone: Zone;
+  /** The zone's offset at the latest bar, in ms. */
+  utcOffset: number;
+  interval: number;
+  [key: string]: any;
+}
+
+export interface PlotSelf {
+  state: Record<string, any>;
+  index: MinMaxIndex | null;
+  array: Float64Array | null;
+  style: PlotStyle;
+  color(c: ColorLike): string;
+  format(v: number): string;
+  tickSize: number;
+}
+
+export interface PlotStyle {
+  color?: ColorLike;
+  width?: number;
+  dash?: number[] | null;
+  axisLabel?: boolean;
+}
+
+export interface IndicatorPlot {
+  key?: string;
+  type: 'line' | 'histogram' | 'dots' | 'band' | 'cloud' | 'custom';
+  color?: ColorLike;
+  colors?: ColorLike[];
+  colorOf?(i: number, ctx: CalcContext): number;
+  width?: number;
+  dash?: number[] | null;
+  offset?: number | string;
+  label?: string;
+  base?: number;
+  column?: boolean;
+  a?: string;
+  b?: string;
+  above?: ColorLike;
+  below?: ColorLike;
+  opacity?: number;
+  back?: boolean;
+  /** `true` makes the values of `key` part of the price range; a function returns the range itself. */
+  range?: boolean | ((ctx: CalcContext, self: PlotSelf, range: { min: number; max: number }, a: number, b: number) => { min: number; max: number } | null);
+  colorable?: boolean;
+  draw?(view: View, ctx: CalcContext, self: PlotSelf): void;
+  last?(ctx: CalcContext, self: PlotSelf, theme: Theme): { value: number; color: string; line?: boolean } | null;
+}
+
+export interface LegendEntry {
+  k?: string;
+  v: string;
+  color?: string;
+}
+
+export interface IndicatorDefinition {
+  id: string;
+  name: string;
+  title?: string;
+  category?: string;
+  /** Overlay on the main pane (false gives it a pane of its own). */
+  overlay?: boolean;
+  precision?: number | 'inherit' | 'volume';
+  scale?: { id: string; top?: number; bottom?: number };
+  behind?: boolean;
+  inputs?: Record<string, IndicatorInput>;
+  buffers?: string[];
+  plots: IndicatorPlot[];
+  legend?(ctx: CalcContext, i: number, theme: Theme, self: PlotSelf): LegendEntry[];
+  /** The instance's name in the legend, instead of name + numbers. */
+  caption?(inputs: Record<string, any>): string;
+  /** Not offered in the list of indicators (the host adds it itself). */
+  hidden?: boolean;
+  /** Not part of chart.serialize(). */
+  transient?: boolean;
+  guides?: number[];
+  zone?: [number, number];
+  calc(ctx: CalcContext): void;
+}
+
+/** A running indicator, as returned by chart.addIndicator(). */
+export class Indicator {
+  constructor(def: IndicatorDefinition, inputs?: Record<string, any>, styles?: Record<string, PlotStyle>);
+  readonly def: IndicatorDefinition;
+  readonly kind: 'indicator';
+  readonly id: string;
+  inputs: Record<string, any>;
+  styles: Record<string, PlotStyle>;
+  visible: boolean;
+  out: Record<string, Float64Array>;
+  data: BarData | null;
+  chart: Chart | null;
+  readonly title: string;
+  setInputs(inputs: Record<string, any>): void;
+  setStyle(key: string, style: PlotStyle): void;
+  format(value: number): string;
+  legend(i: number, theme: Theme): LegendEntry[];
+  serialize(): IndicatorState;
+}
+
+export function computeVolumeProfile(
+  data: BarData,
+  a: number,
+  b: number,
+  rows: number,
+  options?: { valueArea?: number; maxSamples?: number; out?: object | null },
+): { up: Float64Array; down: Float64Array; lo: number; hi: number; step: number; [key: string]: any };
+
+export function computeHeatmap(
+  data: BarData,
+  a: number,
+  b: number,
+  group: number,
+  step: number,
+  options?: { maxSamples?: number; maxRows?: number; out?: object | null },
+): { cells: Float32Array; cols: number; rows: number; col0: number; row0: number; [key: string]: any };
+
+/** For each bar of `data`, the latest close of `other` at or before its time (NaN before the first). */
+export function alignCloses(data: BarData, other: BarData, out: Float64Array, from?: number, n?: number): void;
+/** The factor that puts `values` on the main series' scale at the first visible bar that has both. */
+export function rebase(close: ArrayLike<number>, values: ArrayLike<number>, a: number, b: number): { k: number; f: number };
+
+/* ───────────── Drawings ───────────── */
+
+/** A point of a drawing: a time (`t`) and a price (`p`), so drawings stay in place on every timeframe. */
+export interface DrawingPoint {
+  t: Time;
+  p: number;
+}
+
+export interface DrawingTool {
+  id: string;
+  label: string;
+  /** A 24×24 SVG path. */
+  icon?: string;
+  points: number;
+  draw(ctx: CanvasRenderingContext2D, p: { x: number; y: number }[], env: any): void;
+  hit(p: { x: number; y: number }[], x: number, y: number, env?: any): boolean;
+  [key: string]: any;
+}
+
+export interface Drawing {
+  tool: string;
+  points: DrawingPoint[];
+  color?: string | null;
+  [key: string]: any;
+}
+
+export interface DrawingManager {
+  items: Drawing[];
+  readonly busy: boolean;
+  setTool(id: string | null): void;
+  select(item: Drawing | null): void;
+  remove(item: Drawing): void;
+  clear(): void;
+  setColor(item: Drawing, color: string): void;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  /** Take back the last change to the drawings (up to 100 steps). */
+  undo(): boolean;
+  redo(): boolean;
+  serialize(): Drawing[];
+  restore(list?: Drawing[]): void;
+}
+
+export function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number;
+
+/* ───────────── Trades and markers ───────────── */
+
+export type TradeSide = 'buy' | 'sell' | 'in' | 'out';
+
+export interface Fill {
+  time: Time;
+  price: number;
+  side: TradeSide;
+  qty?: number;
+  label?: string;
+  tag?: string;
+  note?: string;
+  color?: ColorLike;
+  id?: string | number;
+  [key: string]: any;
+}
+
+export interface RoundTrip {
+  side: 'long' | 'short';
+  qty?: number;
+  entry: { time: Time; price: number; [key: string]: any };
+  /** Without an exit the position is open. */
+  exit?: { time: Time; price: number; [key: string]: any };
+  label?: string;
+  tag?: string;
+  note?: string;
+  id?: string | number;
+  [key: string]: any;
+}
+
+export type TradeInput = Fill | RoundTrip;
+
+export interface TradeMarkersOptions {
+  labels?: boolean;
+  connectors?: boolean;
+  openLine?: boolean;
+  autoscale?: boolean;
+  colors?: { buy?: string; sell?: string; profit?: string; loss?: string };
+  formatQty?: ((qty: number) => string) | null;
+}
+
+export class TradeMarkers {
+  constructor(chart: Chart);
+  readonly items: TradeInput[];
+  readonly count: number;
+  visible: boolean;
+  /** Only what happened before this time is shown (Infinity shows everything). A replay sets it. */
+  until: Time;
+  set(list: TradeInput[]): void;
+  add(item: TradeInput): void;
+  remove(target: TradeInput | string | number): void;
+  clear(): void;
+  setOptions(options: TradeMarkersOptions): void;
+  position(): { qty: number; avgPrice: number; realized: number; unrealized: number; bought: number; sold: number };
+  reveal(target: TradeInput | string | number, animate?: boolean): void;
+}
+
+export function barIndexAt(data: BarData, time: Time): number;
+export function normalizeTrades(list: TradeInput[], until?: Time): { items: { id: string | number; source: TradeInput }[]; fills: any[]; trades: any[] };
+export function tradeResult(trade: any, lastPrice?: number): { open: boolean; diff: number; pct: number; amount: number | null } | null;
+export function groupFills(fills: any[], gap: number): { buy: any[]; sell: any[] };
+export function positionOf(fills: any[]): { qty: number; avgPrice: number; realized: number; bought: number; sold: number };
+/** What of a list of trades had happened before `horizon`; a round trip whose exit is still to come is open. */
+export function tradesBefore(list: TradeInput[], horizon: Time): TradeInput[];
+
+export interface BarMarker {
+  time: Time;
+  position?: 'above' | 'below';
+  shape?: 'circle' | 'square' | 'arrowUp' | 'arrowDown';
+  color?: ColorLike;
+  text?: string;
+  id?: string | number;
+  [key: string]: any;
+}
+
+export interface BarMarkers {
+  readonly items: BarMarker[];
+  readonly count: number;
+  visible: boolean;
+  /** Only markers before this time are shown. A replay sets it. */
+  until: Time;
+  set(list: BarMarker[]): void;
+  add(item: BarMarker): void;
+  remove(target: BarMarker | string | number): void;
+  clear(): void;
+}
+
+/* ───────────── Chart ───────────── */
+
+export interface ChartOptions {
+  /** Main series type (an id in seriesTypes). */
+  type?: string;
+  theme?: string | Partial<Theme>;
+  /** Candle colors: 'wa' | 'intl' | 'sumi', or your own pair. */
+  scheme?: string | { up: string; down: string };
+  /** An IANA name ('America/New_York'), a fixed offset from UTC in ms, or a TimeZone. Defaults to the device's zone. */
+  timeZone?: string | Zone;
+  /** A fixed offset in ms: the older spelling of `timeZone`. */
+  utcOffset?: number;
+  overlayLabels?: boolean;
+  formatPrice?(value: number): string;
+  formatTicks?(values: number[]): string[] | null | undefined;
+  formatTime?(time: Time, info: { kind: 'mark'; level: number } | { kind: 'crosshair'; interval: number }): string | null | undefined;
+  legend?: boolean;
+  priceAxis?: boolean;
+  timeAxis?: boolean;
+  grid?: boolean | 'horizontal';
+  interactive?: boolean;
+  crosshair?: boolean | 'vertical';
+  priceLine?: boolean | 'label';
+  rightOffset?: number;
+  series?: Record<string, any>;
+}
+
+export interface PriceLineOptions {
+  price: number;
+  title?: string;
+  color?: ColorLike | null;
+  dash?: number[] | null;
+  width?: number;
+  axisLabel?: boolean;
+  autoscale?: boolean | 'near';
+  box?: boolean;
+  /** Let the user drag the line up and down. The price snaps to the tick size and stays inside min / max. */
+  draggable?: boolean;
+  min?: number;
+  max?: number;
+}
+
+export interface PriceLine extends PriceLineOptions {
+  readonly id: string;
+}
+
+/** `items` are the objects the host passed in; x and y are CSS px relative to the chart. */
+export interface TradeHit {
+  items: TradeInput[];
+  side: 'buy' | 'sell';
+  x: number;
+  y: number;
+}
+
+export interface PriceLineEvent {
+  line: PriceLine;
+  price: number;
+  /** The price the drag began at. */
+  from: number;
+}
+
+/**
+ * Asked for older bars when the view nears the first one. Return bars that end before `before` (about `count` of
+ * them); an empty result means there is no more history.
+ */
+export type HistoryLoader = (request: { before: Time; count: number }) => BarData | Bar[] | null | undefined | Promise<BarData | Bar[] | null | undefined>;
+
+export interface ChartState {
+  type: string;
+  scaleMode: ScaleMode;
+  indicators: IndicatorState[];
+  drawings: Drawing[];
+  [key: string]: any;
+}
+
+export interface IndicatorState {
+  id: string;
+  inputs: Record<string, any>;
+  styles?: Record<string, PlotStyle>;
+  visible?: boolean;
+}
+
+export interface ChartEvents {
+  crosshair: any;
+  range: any;
+  data: any;
+  history: { added: number; done: boolean; error: unknown };
+  indicators: any;
+  type: any;
+  tool: any;
+  drawings: any;
+  'drawing:select': any;
+  'indicator:settings': Indicator;
+  theme: any;
+  frame: any;
+  trades: any;
+  'trade:hover': TradeHit | null;
+  'trade:click': TradeHit;
+  markers: any;
+  'marker:hover': { items: BarMarker[]; [key: string]: any } | null;
+  'marker:click': { items: BarMarker[]; [key: string]: any };
+  'priceline:drag': PriceLineEvent;
+  'priceline:change': PriceLineEvent;
+  timezone: Zone;
+}
+
+export class Chart extends EventEmitter {
+  constructor(container: HTMLElement, options?: ChartOptions);
+  on<K extends keyof ChartEvents>(type: K, fn: (payload: ChartEvents[K]) => void): () => void;
+  on(type: string, fn: (payload: any) => void): () => void;
+
+  readonly options: ChartOptions;
+  /** The time zone times are shown in. */
+  readonly zone: Zone;
+  /** The zone's offset from UTC at the latest bar, in ms. */
+  readonly utcOffset: number;
+  readonly theme: Theme;
+  readonly symbol: { name: string; description: string; precision: number; [key: string]: any };
+  readonly data: BarData;
+  readonly timeScale: TimeScale;
+  readonly main: Series;
+  readonly indicators: Indicator[];
+  readonly drawings: DrawingManager;
+  readonly trades: TradeMarkers;
+  readonly markers: BarMarkers;
+  readonly priceLines: PriceLine[];
+  readonly root: HTMLElement;
+  readonly width: number;
+  readonly height: number;
+  readonly stats: { frameMs: number; drawMs: number };
+
+  setSymbol(info: { name?: string; description?: string; precision?: number; [key: string]: any }, timeframeLabel?: string): void;
+  /**
+   * Show these bars. `keepView` keeps the visible range as it is; `keepZoom` keeps the bar spacing and shows the
+   * latest bars.
+   */
+  setData(data: BarData, options?: { keepView?: boolean; keepZoom?: boolean }): void;
+  /** Put older bars in front of the data; the view stays on the bars it showed. Returns how many were added. */
+  prepend(older: BarData | Bar[]): number;
+  /** Load older history on demand, when the view nears the first bar. Pass null to stop. */
+  setHistoryLoader(loader: HistoryLoader | null): void;
+  /** Overwrites the latest bar when `time` matches, appends when it is newer. */
+  update(bar: Bar): void;
+  append(bar: Bar): void;
+  setTimeZone(zone: string | Zone): void;
+
+  readonly type: string;
+  setType(type: string): void;
+  setSeriesOptions(options: Record<string, any>): void;
+
+  addIndicator(id: string, inputs?: Record<string, any>, styles?: Record<string, PlotStyle> | null): Indicator;
+  removeIndicator(indicator: Indicator): void;
+  setIndicatorVisible(indicator: Indicator, visible: boolean): void;
+  updateIndicator(indicator: Indicator, inputs?: Record<string, any> | null, styles?: Record<string, PlotStyle> | null): void;
+  refreshIndicator(indicator: Indicator, from?: number): void;
+  /**
+   * Overlay another symbol's closes, rebased to the main series at the first visible bar (so both start from the
+   * same point whatever their prices). Read it best on the percent scale.
+   */
+  addComparison(data: BarData, options?: { name?: string; color?: ColorLike; precision?: number }): Indicator;
+  updateComparison(comparison: Indicator, data: BarData): void;
+
+  setTheme(theme: string | Partial<Theme>, scheme?: string | { up: string; down: string }): void;
+  refreshLocale(): void;
+  setScaleMode(mode: ScaleMode): void;
+  readonly scaleMode: ScaleMode;
+
+  /** Visible bars [first, last], clamped to the data. */
+  visibleBars(): [number, number];
+  visibleTimeRange(): { from: Time; to: Time };
+  setVisibleTimeRange(from: Time, to: Time, animate?: boolean): void;
+  fitTimeRange(from: Time, to?: Time | null): void;
+  releaseFit(): void;
+  showLastBars(count: number, animate?: boolean): void;
+  fitContent(): void;
+  scrollToRealtime(): void;
+  scrollToTime(time: Time, animate?: boolean): void;
+
+  addPriceLine(options: PriceLineOptions): PriceLine;
+  updatePriceLine(line: PriceLine | string, options: Partial<PriceLineOptions>): void;
+  /** Without an argument, removes every line. */
+  removePriceLine(line?: PriceLine | string | null): void;
+
+  invalidate(what?: string): void;
+  renderNow(): void;
+  toCanvas(): HTMLCanvasElement;
+  serialize(): ChartState;
+  restore(state: Partial<ChartState>): void;
+  destroy(): void;
+}
+
+/* ───────────── Replay ───────────── */
+
+/** Something that takes bars the way a live chart does. A Chart is one. */
+export interface BarSink {
+  append(bar: Bar): void;
+  update(bar: Bar): void;
+}
+
+export interface ReplayOptions {
+  /** The finest data there is, in time order and not overlapping (coarse old data first, fine recent data last). */
+  sources: BarData[] | BarData;
+  /** Bars to build: an entry of TIMEFRAMES or its id. null shows every source row as a bar. */
+  timeframe?: Timeframe | string | null;
+  /** The zone daily and longer bars are cut by. */
+  utcOffset?: Zone;
+}
+
+/**
+ * The bars of a timeframe as they were at any moment of the past, built from finer data. No look-ahead: `data`
+ * depends only on the rows before the cursor, and seeking gives the same bars as stepping there.
+ */
+export class Replay {
+  constructor(options: ReplayOptions);
+  readonly sources: BarData[];
+  readonly tf: Timeframe | null;
+  /** Number of source rows. */
+  readonly length: number;
+  /** The bars as they stood at the cursor. One object for the life of the replay. */
+  readonly data: BarData;
+  /** Nominal length of one bar in ms. */
+  readonly barMs: number;
+  /** Source rows that have happened. */
+  readonly position: number;
+  readonly done: boolean;
+  /** Time of the last row that happened (NaN before the first). */
+  readonly time: Time;
+  /** Time of the next row (Infinity at the end): everything before it is known, nothing from it on. */
+  readonly horizon: Time;
+  readonly startTime: Time;
+  readonly endTime: Time;
+  timeAt(row: number): Time;
+  lowerBound(time: Time): number;
+  positionAt(time: Time): number;
+  seek(time: Time): this;
+  seekTo(position: number): this;
+  /** Forward only. Each bar that changed is reported once. Returns the rows applied. */
+  advanceTo(time: Time, sink?: BarSink): number;
+  step(rows?: number, sink?: BarSink): number;
+  stepBar(sink?: BarSink): number;
+  stepBarBack(): this;
+  barEnd(): number;
+  barStart(): number;
+}
+
+export interface ReplayPlayerOptions extends ReplayOptions {
+  /** Bars per second while playing. */
+  speed?: number;
+  /** Cut chart.trades and chart.markers at the horizon (default true). */
+  markers?: boolean;
+}
+
+export interface ReplayPlayerEvents {
+  time: { time: Time; position: number; length: number };
+  state: boolean;
+  end: undefined;
+  stop: undefined;
+}
+
+/** Plays a Replay on a Chart, feeding it the way a live feed does. */
+export class ReplayPlayer extends EventEmitter {
+  constructor(chart: Chart, options: ReplayPlayerOptions);
+  on<K extends keyof ReplayPlayerEvents>(type: K, fn: (payload: ReplayPlayerEvents[K]) => void): () => void;
+  on(type: string, fn: (payload: any) => void): () => void;
+  readonly chart: Chart;
+  readonly replay: Replay;
+  speed: number;
+  readonly playing: boolean;
+  readonly time: Time;
+  readonly horizon: Time;
+  readonly position: number;
+  readonly length: number;
+  readonly done: boolean;
+  /** Whether the chart is showing the replay. */
+  readonly active: boolean;
+  seek(time: Time): this;
+  seekTo(position: number): this;
+  step(rows?: number): this;
+  stepBar(): this;
+  stepBarBack(): this;
+  play(): this;
+  pause(): this;
+  toggle(): this;
+  /** Advance by `dt` ms of real time. Called from the animation frame while playing. Returns the rows applied. */
+  tick(dt: number): number;
+  /** Leave the replay; the chart gets back the data it showed before unless `restore` is false. */
+  stop(options?: { restore?: boolean }): void;
+}
+
+/* ───────────── Figures ───────────── */
+
+export interface Mark {
+  id: string | number;
+  kind: 'rect' | 'text' | 'circle' | 'path' | 'arc' | (string & {});
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  datum?: any;
+  [key: string]: any;
+}
+
+export interface FigureOptions {
+  theme?: string | Partial<Theme>;
+  scheme?: string | { up: string; down: string };
+  width?: number;
+  height?: number;
+  hitSlop?: number;
+  cursor?: string;
+  emphasis?: { active?: Record<string, any>; selected?: Record<string, any> };
+  [key: string]: any;
+}
+
+export interface FigureEvents {
+  layout: Mark[];
+  hover: { mark: Mark | null; x: number; y: number };
+  click: { mark: Mark | null; x: number; y: number };
+}
+
+export class Figure extends EventEmitter {
+  static id: string;
+  static label: string;
+  constructor(container: HTMLElement, options?: FigureOptions);
+  on<K extends keyof FigureEvents>(type: K, fn: (payload: FigureEvents[K]) => void): () => void;
+  on(type: string, fn: (payload: any) => void): () => void;
+  options: FigureOptions;
+  theme: Theme;
+  marks: Mark[];
+  readonly active: string | number | null;
+  readonly selected: string | number | null;
+  setData(data: any): void;
+  setOptions(patch: FigureOptions): void;
+  setTheme(theme: string | Partial<Theme>, scheme?: string | { up: string; down: string }): void;
+  markById(id: string | number): Mark | null;
+  markAt(x: number, y: number): Mark | null;
+  setActive(id: string | number | null): void;
+  setSelected(id: string | number | null): void;
+  invalidate(what?: 'layout' | 'paint'): void;
+  renderNow(): void;
+  toCanvas(): HTMLCanvasElement;
+  destroy(): void;
+  /** For subclasses: lay out and draw. */
+  paint(ctx: CanvasRenderingContext2D): void;
+  /** For subclasses: report a mark that can be pointed at. */
+  expose(geometry: Mark): void;
+  font(size?: number, weight?: number): string;
+  color(c: ColorLike): string;
+}
+
+export class CartesianFigure extends Figure {}
+export class SparklineFigure extends CartesianFigure {
+  direction: 'up' | 'down' | 'flat' | null;
+}
+export class DonutFigure extends Figure {
+  ring: { cx: number; cy: number; r0: number; r1: number };
+}
+export class TreemapFigure extends Figure {}
+
+export function createFigure(container: HTMLElement, type: string, options?: FigureOptions): Figure;
+
+export interface MarkType {
+  id: string;
+  extent?(spec: any, env: any): any;
+  draw(ctx: CanvasRenderingContext2D, spec: any, env: any): void;
+  [key: string]: any;
+}
+
+export interface Scale {
+  type: 'linear' | 'time' | 'band' | (string & {});
+  domain: any[];
+  range: [number, number];
+  /** Width of a band (0 for continuous scales). */
+  bandwidth: number;
+  /** Value → px. */
+  scale(value: any): number;
+  pos(value: any): number;
+  invert?(px: number): any;
+  ticks(count?: number): any[];
+  [key: string]: any;
+}
+
+export function linearScale(spec: { domain: [number, number]; range: [number, number]; reverse?: boolean; type?: string }): Scale;
+export function timeScale(spec: { domain: [Time, Time]; range: [number, number]; reverse?: boolean; utcOffset?: Zone }): Scale;
+export function bandScale(spec: { domain: any[]; range: [number, number]; reverse?: boolean; padding?: number }): Scale;
+export function makeScale(spec: Record<string, any> | undefined, values: any[], range: [number, number]): Scale;
+export function niceDomain(lo: number, hi: number, count?: number): [number, number];
+/** Calendar ticks between two times, in the calendar of `zone`. */
+export function timeTicks(lo: Time, hi: Time, count: number, zone?: Zone): Time[];
+
+export function spreadLabels(positions: number[], options?: { gap?: number; min?: number; max?: number }): number[];
+export function placeTickLabels<T extends object>(ticks: T[], minX: number, maxX: number, gap?: number): (T & { left: number })[];
+export function placeBoxes(
+  items: any[],
+  options?: { maxX?: number; h?: number; gap?: number; minY?: number; maxY?: number },
+): Map<string | number, { x: number; y: number; side: 'start' | 'end' }>;
+/** For each series and category, where its bar segment runs: { from, to } in value units. */
+export function stackValues(series: number[][], mode?: 'stack' | 'percent'): { from: number; to: number }[][];
+/** The id of the box to move to with an arrow key, or null. */
+export function nextInDirection(
+  boxes: { id: string | number; x: number; y: number; w: number; h: number }[],
+  fromId: string | number,
+  dir: 'left' | 'right' | 'up' | 'down',
+): string | number | null;
+
+export const PHI: number;
+export function squarify(
+  items: { value: number; [key: string]: any }[],
+  options: { width: number; height: number; gap?: number; round?: boolean; ratio?: number },
+): { index: number; x0: number; y0: number; x1: number; y1: number }[];
+export function fitLines(lines: any[], w: number, h: number): number;
+export function ellipsize(measure: (text: string) => number, text: string, max: number, ellipsis?: string): string;
+
+export function hitTest(marks: Mark[], x: number, y: number, slop?: number): Mark | null;
+export function distanceTo(mark: Mark, x: number, y: number): number;
+export function fadeOpacities(count: number, options?: { from?: number; to?: number }): number[];
+export function linkPoints(a: { x: number; y: number }, b: { x: number; y: number }, direction?: 'h' | 'v', steps?: number): { x: number; y: number }[];
+
+export function directionOf(delta: number): 'up' | 'down' | 'flat';
+export function sparklineMarks(values: number[], options?: Record<string, any>): any;
+export function donutSlices(
+  items: { id?: string | number; value: number; [key: string]: any }[],
+  options?: { startAngle?: number; padAngle?: number },
+): any[];
+export function sectorOutline(sector: { cx?: number; cy?: number; r0: number; r1: number; a0: number; a1: number; gap?: number; corner?: number }): any;
+export function sectorBounds(sector: { cx: number; cy: number; r0: number; r1: number; a0: number; a1: number }): { x: number; y: number; w: number; h: number };

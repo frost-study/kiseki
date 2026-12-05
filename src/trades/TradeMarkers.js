@@ -1,4 +1,5 @@
 import { MinMaxIndex } from '../core/MinMaxIndex.js';
+import { offsetAt } from '../core/timezone.js';
 import { formatDateTime, formatDuration, formatPercent } from '../core/format.js';
 import { t } from '../core/i18n.js';
 
@@ -58,8 +59,10 @@ export function barIndexAt(data, time) {
  *   { side: 'long' | 'short', qty?, entry: { time, price }, exit?: { time, price }, … }  a round trip (in and out)
  *
  * Entries without a finite time and price are skipped. Fills come back sorted by time.
+ * With `until`, fills at or after that time are left out (a round trip whose exit is still to come is an open
+ * one); `items` still lists every entry.
  */
-export function normalizeTrades(list) {
+export function normalizeTrades(list, until = Infinity) {
   const items = [];
   const fills = [];
   const trades = [];
@@ -86,20 +89,22 @@ export function normalizeTrades(list) {
     if (src.entry) {
       const a = point(src.entry);
       if (!a) continue;
-      const b = point(src.exit);
-      const long = !SELL_SIDES.has(src.side);
-      const trade = { id, long, qty, entry: null, exit: null, source: src };
-      trade.entry = make(a, long, 'entry', trade, src.entry);
-      fills.push(trade.entry);
-      if (b) {
-        trade.exit = make(b, !long, 'exit', trade, src.exit);
-        fills.push(trade.exit);
+      if (a.time < until) {
+        const b = point(src.exit);
+        const long = !SELL_SIDES.has(src.side);
+        const trade = { id, long, qty, entry: null, exit: null, source: src };
+        trade.entry = make(a, long, 'entry', trade, src.entry);
+        fills.push(trade.entry);
+        if (b && b.time < until) {
+          trade.exit = make(b, !long, 'exit', trade, src.exit);
+          fills.push(trade.exit);
+        }
+        trades.push(trade);
       }
-      trades.push(trade);
     } else {
       const p = point(src);
       if (!p) continue;
-      fills.push(make(p, BUY_SIDES.has(src.side) || !SELL_SIDES.has(src.side), null, null, src));
+      if (p.time < until) fills.push(make(p, BUY_SIDES.has(src.side) || !SELL_SIDES.has(src.side), null, null, src));
     }
     items.push({ id, source: src });
   }
@@ -233,6 +238,10 @@ export class TradeMarkers {
     this.hover = null;
   }
 
+  #list = [];
+  #until = Infinity;
+  /** Times of every fill, hidden ones included, sorted (to tell when `until` changes what is shown). */
+  #times = new Float64Array(0);
   #items = [];
   #fills = [];
   #trades = [];
@@ -274,7 +283,37 @@ export class TradeMarkers {
 
   /** Replace every marker. See normalizeTrades() for the accepted shapes. */
   set(list) {
-    const { items, fills, trades } = normalizeTrades(list);
+    this.#list = Array.isArray(list) ? list : [];
+    this.#times = Float64Array.from(normalizeTrades(this.#list).fills, (f) => f.time);
+    this.#rebuild();
+    this.#changed();
+  }
+
+  /**
+   * Nothing at or after this time is shown, and a round trip whose exit is still to come is drawn as an open
+   * position (Infinity, the default, shows everything). A replay sets it to its horizon, so the markers
+   * never tell what happens next; `position()` then is the position as it stood.
+   */
+  get until() {
+    return this.#until;
+  }
+
+  set until(time) {
+    time = time === time && time !== null && time !== undefined ? Number(time) : Infinity;
+    if (time === this.#until) return;
+    const times = this.#times;
+    const shown = (t) => lowerBound(times, t, (v) => v);
+    const same = shown(time) === shown(this.#until);
+    this.#until = time;
+    if (same) return;
+    this.#rebuild();
+    this.#groupGap = NaN;
+    this.#setHover(null);
+    this.chart.invalidate();
+  }
+
+  #rebuild() {
+    const { items, fills, trades } = normalizeTrades(this.#list, this.#until);
     this.#items = items;
     this.#fills = fills;
     this.#trades = trades;
@@ -282,7 +321,6 @@ export class TradeMarkers {
     this.#minmax = new MinMaxIndex();
     this.#minmax.update(this.#prices, this.#prices, 0, fills.length);
     this.#stale = true;
-    this.#changed();
   }
 
   /** Add one entry. Returns its id (the entry's own `id` when it has one). */
@@ -842,10 +880,10 @@ export class TradeMarkers {
 
   #timeText(time) {
     const chart = this.chart;
-    const offset = chart.utcOffset;
+    const offset = chart.zone ?? chart.utcOffset ?? 0;
     // As fine as the time itself: a date for midnight, seconds when it has them, milliseconds only on sub-second data.
     const fine = chart.data.interval < 1000 ? 1 : 1000;
-    const interval = time % 1000 ? fine : time % 60_000 ? 1000 : (time + offset) % DAY ? 60_000 : DAY;
+    const interval = time % 1000 ? fine : time % 60_000 ? 1000 : (time + offsetAt(offset, time)) % DAY ? 60_000 : DAY;
     return chart.options.formatTime?.(time, { kind: 'crosshair', interval }) ?? formatDateTime(time, offset, interval);
   }
 

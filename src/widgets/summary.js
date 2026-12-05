@@ -12,13 +12,14 @@ import { t } from '../core/i18n.js';
 import { ICON, h, svg } from './dom.js';
 import { RANGES, loadRange, rangeById, rangeStats } from './ranges.js';
 import { flag, getFeed, list, mountWidget, onLocaleChange, setWidgetLocale } from './shared.js';
+import { resolveZone } from '../core/timezone.js';
 
 export function createSummaryWidget(container, options = {}) {
   const feed = options.feed ?? getFeed();
   if (options.lang) setWidgetLocale(options.lang);
   const mount = mountWidget(container, 'kw-card kw-summary', options);
   const root = mount.root;
-  const utcOffset = -new Date().getTimezoneOffset() * 60_000;
+  const utcOffset = resolveZone(options.timeZone);
   const symbols = list(options.symbols ?? options.symbol).filter((id) => feed.symbol(id));
   // The symbol attribute is the currently selected symbol. If it is not in the list it is added at the front (so other widgets can drive it).
   if (options.symbols && options.symbol && feed.symbol(options.symbol) && !symbols.includes(options.symbol)) symbols.unshift(options.symbol);

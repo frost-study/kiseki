@@ -1,4 +1,5 @@
 import { getLocale, setLocale } from '../core/i18n.js';
+import { localZone } from '../core/timezone.js';
 import { applyThemeVars } from '../core/styles.js';
 import { resolveTheme } from '../core/theme.js';
 import { DemoFeed } from '../data/feed.js';
@@ -20,7 +21,7 @@ if (typeof document !== 'undefined') {
 
 /** The shared data feed. Synthetic data (DemoFeed) unless one is set. */
 export function getFeed() {
-  return (feed ??= new DemoFeed({ utcOffset: -new Date().getTimezoneOffset() * 60_000 }));
+  return (feed ??= new DemoFeed({ utcOffset: localZone() }));
 }
 
 /**

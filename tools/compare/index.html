@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kiseki benchmark: compared with other libraries</title>
+    <style>
+      /* Colors and fonts come from the chart theme (--kc-* variables, set by the script). */
+      * { box-sizing: border-box; }
+      html { background: var(--kc-bg, #f5f2eb); }
+      body { margin: 0; color: var(--kc-text); font: 14px/1.7 var(--kc-font); }
+      a { color: inherit; text-underline-offset: 3px; }
+      button, select { font: inherit; color: inherit; }
+      .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px 60px; }
+      h1 { margin: 28px 0 6px; font-size: 26px; line-height: 1.35; }
+      h2 { margin: 28px 0 4px; font-size: 15px; }
+      p { margin: 0 0 12px; max-width: 52em; color: var(--kc-muted); }
+      .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 20px 0 12px; }
+      .run { height: 32px; padding: 0 16px; border: 1px solid var(--kc-text); border-radius: 3px; background: var(--kc-text); color: var(--kc-bg); cursor: pointer; }
+      .run:disabled { opacity: .5; cursor: default; }
+      .run:focus-visible, select:focus-visible { outline: 1px solid var(--kc-text); outline-offset: 2px; }
+      select { height: 32px; padding: 0 8px; border: 1px solid var(--kc-border); border-radius: 3px; background: var(--kc-bg); }
+      .status { color: var(--kc-muted); font: 12.5px var(--kc-mono); }
+      /* The libraries draw on a plain white box, whatever the page's theme: each brings its own colors. */
+      #stage { height: 420px; border: 1px solid var(--kc-border); background: #fff; color: #222; overflow: hidden; }
+      .scroll { overflow-x: auto; }
+      table { border-collapse: collapse; min-width: 640px; width: 100%; font-size: 13px; }
+      th, td { padding: 6px 10px; border-bottom: 1px solid var(--kc-border); text-align: right; white-space: nowrap; }
+      th:first-child, td:first-child { text-align: left; }
+      th { color: var(--kc-muted); font-weight: 500; }
+      td { font: 12.5px var(--kc-mono); }
+      td.note { color: var(--kc-faint); }
+      .env { margin-top: 10px; color: var(--kc-faint); font: 12px var(--kc-mono); overflow-wrap: anywhere; }
+      code { font: 12.5px var(--kc-mono); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Compared with other libraries</h1>
+      <p>
+        The same synthetic data, the same box and the same steps for each library, one after another. This is the one page of the
+        project that runs code from elsewhere: pressing Run fetches the other libraries, at the pinned versions listed below,
+        from the jsDelivr CDN (checked against a hash). Nothing is fetched before that, and the page is not part of the published site.
+      </p>
+      <p>
+        A figure is the main-thread time one step costs, in milliseconds (median / 95th percentile): the library's own call, the
+        microtasks it leaves behind, and every animation-frame callback that runs before the next step. Steps are one per display
+        frame. <b>Load</b> is the call that sets the data plus the first frame. <b>Zoomed out</b> shows every point and shifts the
+        view by one bar per frame. <b>Panning</b> shows 150 bars and moves them three bars per frame. <b>Live tick</b> changes
+        the last bar. A dash means the library could not show what the step asks for (the note says why).
+      </p>
+      <div class="bar">
+        <button class="run" id="run" type="button">Run</button>
+        <label>
+          Sizes
+          <select id="preset">
+            <option value="quick">Quick (up to 100k)</option>
+            <option value="full" selected>Full (up to 1M)</option>
+          </select>
+        </label>
+        <span class="status" id="status" role="status"></span>
+      </div>
+      <div id="stage"></div>
+      <div id="results" aria-live="polite"></div>
+      <div class="env" id="env"></div>
+    </div>
+    <script type="module" src="compare.js"></script>
+  </body>
+</html>

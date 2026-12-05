@@ -106,6 +106,61 @@ export class BarData {
     this.touch(i);
   }
 
+  /** Drop the bars from index n on (a replay stepping back). The capacity and the bars before n are kept. */
+  truncate(n) {
+    n = Math.max(0, Math.floor(n));
+    if (!(n < this.length)) return;
+    this.length = n;
+    this.#interval = 0;
+    if (n < this.#indexFrom) this.#indexFrom = n;
+  }
+
+  /**
+   * Put the first `count` bars of `older` in front (history loaded later). Every index moves up by the
+   * number added, which is returned.
+   * @param {BarData} older bars that all come before this data
+   */
+  prepend(older, count = older.length) {
+    const m = Math.max(0, Math.min(Math.floor(count), older.length));
+    if (!m) return 0;
+    const n = this.length;
+    if (n + m > this.capacity) this.#alloc(Math.max(n + m + 64, this.#grown()));
+    const move = (to, from) => {
+      to.copyWithin(m, 0, n);
+      to.set(from.subarray(0, m));
+    };
+    move(this.time, older.time);
+    move(this.volume, older.volume);
+    move(this.close, older.close);
+    if (!this.aliased) {
+      move(this.open, older.open);
+      move(this.high, older.high);
+      move(this.low, older.low);
+    }
+    this.length = n + m;
+    this.#interval = 0;
+    this.#indexFrom = 0;
+    return m;
+  }
+
+  /** A copy of the bars [from, to). */
+  slice(from = 0, to = this.length) {
+    from = Math.max(0, Math.min(this.length, from));
+    to = Math.max(from, Math.min(this.length, to));
+    const n = to - from;
+    const d = new BarData(n + 16, { aliased: this.aliased });
+    d.time.set(this.time.subarray(from, to));
+    d.volume.set(this.volume.subarray(from, to));
+    d.close.set(this.close.subarray(from, to));
+    if (!this.aliased) {
+      d.open.set(this.open.subarray(from, to));
+      d.high.set(this.high.subarray(from, to));
+      d.low.set(this.low.subarray(from, to));
+    }
+    d.length = n;
+    return d;
+  }
+
   /** After writing to the arrays directly, report the first changed index. */
   touch(from) {
     if (from < this.#indexFrom) this.#indexFrom = from;
@@ -171,7 +226,8 @@ export class BarData {
   /** LOD index over low/high (updated incrementally, only when needed). */
   minmax() {
     if (this.#indexFrom < this.length || this.#index.n !== this.length) {
-      const from = this.length < this.#index.n ? 0 : Math.min(this.#indexFrom, this.#index.n);
+      // A shorter length (truncate) only invalidates the blocks from the new end on.
+      const from = Math.min(this.#indexFrom, this.#index.n, this.length);
       this.#index.update(this.low, this.high, from, this.length);
       this.#indexFrom = this.length;
     }

@@ -59,3 +59,52 @@ test('Interaction (not interactive): markers show on press, and a click is repor
   f.fire('pointercancel', at('pointercancel', 50, 60));
   assert.equal(f.calls.some((c) => c[0].endsWith('.click')), false);
 });
+
+test('Interaction: a draggable price line follows the pointer, snapped to the tick, and reports where it ended', () => {
+  const handlers = new Map();
+  const events = [];
+  const scale = { auto: true, y: (price) => 400 - price * 2, value: (y) => (400 - y) / 2 };
+  const lines = [{ id: 'stop', price: 100, draggable: true, min: 90 }, { id: 'fixed', price: 120 }];
+  const chart = {
+    options: {},
+    root: { addEventListener: (type, fn) => handlers.set(type, fn), removeEventListener() {}, style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }), focus() {}, setPointerCapture() {} },
+    plotWidth: 300,
+    height: 428,
+    timeAxisHeight: 28,
+    panes: [{ rect: { x: 0, y: 0, w: 300, h: 400 }, scale }],
+    main: { precision: 1 },
+    priceLines: lines,
+    drawings: { tool: null, hover: null, busy: false, down: () => false, move() {}, select() {} },
+    trades: { hover: null, pointer() {}, click() {} },
+    markers: { hover: null, pointer() {}, click() {} },
+    timeScale: {},
+    releaseFit() {},
+    stopAnimation() {},
+    setCrosshair() {},
+    clearCrosshair() {},
+    invalidate() {},
+    updatePriceLine: (line, options) => Object.assign(line, options),
+    emit: (type, payload) => events.push([type, payload.price, payload.from]),
+  };
+  globalThis.cancelAnimationFrame ??= () => {};
+  new Interaction(chart);
+  const fire = (type, x, y) => handlers.get(type)({ type, clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', button: 0, target: { closest: () => null }, timeStamp: 0, preventDefault() {} });
+
+  fire('pointermove', 50, 202); // 2 px from the line at y = 200
+  assert.equal(chart.root.style.cursor, 'ns-resize');
+  fire('pointerdown', 50, 202);
+  assert.equal(scale.auto, false, 'the scale holds still during the drag');
+  fire('pointermove', 50, 150.3);
+  assert.equal(lines[0].price, 124.9, 'snapped to one decimal');
+  fire('pointermove', 50, 390);
+  assert.equal(lines[0].price, 90, 'not below its own minimum');
+  fire('pointerup', 50, 390);
+  assert.equal(scale.auto, true);
+  assert.deepEqual(events.at(-1), ['priceline:change', 90, 100]);
+  assert.deepEqual(events.filter((e) => e[0] === 'priceline:drag').map((e) => e[1]), [124.9, 90]);
+  // the fixed line is not grabbed: the press pans instead
+  fire('pointerdown', 50, 160);
+  fire('pointerup', 50, 160);
+  assert.equal(lines[1].price, 120);
+  assert.equal(events.filter((e) => e[0] === 'priceline:change').length, 1);
+});

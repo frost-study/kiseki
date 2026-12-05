@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kiseki Chart: the single-file build</title>
+    <style>
+      body { margin: 0; background: #f5f2eb; color: #3a3732; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+      main { max-width: 960px; margin: 0 auto; padding: 20px 16px 32px; }
+      h1 { font-size: 18px; margin: 0 0 4px; }
+      p { margin: 0 0 12px; color: #77726a; }
+      code { font: 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+      kiseki-chart { height: 460px; border: 1px solid #d9d3c6; margin-top: 12px; }
+      #status { font: 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>The single-file build</h1>
+      <p>
+        Everything on this page comes from one file, <code>dist/kiseki-embed.js</code>, made by <code>npm run build</code>:
+        the widgets and the engine under them in one request instead of one per module. All data here is synthetic.
+      </p>
+      <div id="status">Loading…</div>
+      <kiseki-heatmap target="kiseki-chart"></kiseki-heatmap>
+      <kiseki-chart symbol="FABLE" timeframe="1h"></kiseki-chart>
+    </main>
+    <script type="module">
+      const status = document.getElementById('status');
+      try {
+        const widgets = await import('../dist/kiseki-embed.js');
+        const loaded = performance.getEntriesByType('resource').filter((r) => r.name.endsWith('.js'));
+        status.textContent = `${widgets.WIDGETS.length} widgets registered from ${loaded.length} script file${loaded.length === 1 ? '' : 's'}.`;
+      } catch {
+        status.textContent = 'dist/kiseki-embed.js is not there yet: run "npm run build" in the repository first.';
+      }
+    </script>
+  </body>
+</html>

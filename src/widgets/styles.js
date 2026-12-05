@@ -16,6 +16,7 @@ export const widgetCss = `
 :host(kiseki-chart) { height: 560px; }
 :host(kiseki-summary) { height: 440px; }
 :host(kiseki-price-card) { height: 212px; }
+:host(kiseki-heatmap) { height: 240px; }
 :host(kiseki-ribbon) { height: 46px; }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -38,6 +39,7 @@ button { font: inherit; color: inherit; }
 .kw-workspace { display: flex; flex-direction: column; overflow: hidden; }
 .kw-workspace > .mast { flex: none; height: 56px; }
 .kw-workspace > .strip { flex: none; height: 36px; }
+.kw-workspace > .replay { flex: none; height: 36px; }
 .kw-workspace > .stage { flex: 1; }
 .kw-workspace > .dock { flex: none; height: 34px; }
 .kw-workspace.no-mast > .mast, .kw-workspace.no-strip > .strip, .kw-workspace.no-dock > .dock { display: none; }
@@ -99,6 +101,7 @@ button { font: inherit; color: inherit; }
   fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
 }
 .btn .caret, .symbol .caret, .tab .caret { width: 9px; height: 9px; opacity: .55; stroke-width: 2.2; }
+.btn.marked { box-shadow: inset 0 -2px 0 var(--kc-accent); }
 .btn.outline { border: 1px solid var(--kc-border); }
 .btn.outline:hover { border-color: var(--kc-text); background: none; }
 .btn.primary { background: var(--kc-text); color: var(--kc-bg); padding: 0 14px; }
@@ -152,6 +155,21 @@ button { font: inherit; color: inherit; }
   font-size: 15px; font-weight: 600;
   pointer-events: none;
 }
+
+/* ───── Replay bar: shown while a replay is on (or its start is being picked) ───── */
+.replay {
+  display: flex; align-items: center; gap: 2px;
+  padding: 0 12px 0 14px;
+  border-bottom: 1px solid var(--kc-border);
+  background: var(--kc-surface);
+  white-space: nowrap;
+}
+.replay[hidden] { display: none; }
+.replay .hint { font-size: 12px; color: var(--kc-muted); }
+.replay .clock { font: 12px/1 var(--kc-mono); color: var(--kc-muted); padding: 0 10px 0 6px; }
+.replay .scrub { flex: 1; min-width: 60px; margin: 0 8px; accent-color: var(--kc-text); }
+.replay .btn:hover { background: var(--kc-bg); }
+.replay .btn.on:hover { background: var(--kc-text); }
 
 /* Small bar shown for the selected drawing. */
 .floatbar {
@@ -302,6 +320,13 @@ button { font: inherit; color: inherit; }
 .chg.down { color: var(--kc-down); }
 .plot { position: relative; flex: 1; min-height: 40px; }
 .kw-empty { display: grid; place-items: center; height: 100%; color: var(--kc-faint); font-size: 12px; }
+
+/* ───── Heatmap: a treemap figure with a button over each tile ───── */
+.kw-heatmap { padding: 6px; }
+.kw-heatmap .hits { position: absolute; inset: 0; }
+.kw-heatmap .hit { position: absolute; margin: 0; padding: 0; border: 0; border-radius: 2px; background: none; cursor: pointer; }
+.kw-heatmap .hit:hover { background: color-mix(in srgb, var(--kc-text) 7%, transparent); }
+.kw-heatmap .hit:focus-visible { outline: none; }
 
 /* ───── Price card ───── */
 .kw-price-card { padding: 12px 14px 10px; gap: 5px; }

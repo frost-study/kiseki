@@ -1,3 +1,4 @@
+import { BarData } from '../core/BarData.js';
 import { t } from '../core/i18n.js';
 import { MarketSim, expandBars, generateHistory, synthesizeTicks } from './simulator.js';
 import { Aggregator, TIMEFRAMES, aggregateTicks, resample, timeframeById } from './timeframes.js';
@@ -24,16 +25,23 @@ export const DEMO_SYMBOLS = [
  *   timeframes(symbolId)             timeframe ids available for that symbol
  *   async history(symbolId, tfId)    returns a BarData
  *   subscribe(symbolId, tfId, onBar) live updates via onBar(bar, isNew); returns an unsubscribe function
+ *
+ * Two more are optional:
+ *   async older(symbolId, tfId, before, count)   bars older than `before`, loaded as the user scrolls back
+ *   replaySources(symbolId, tfId)                the finest data there is, for replaying tick by tick
  */
 export class DemoFeed {
   /**
    * @param {object} [opts]
-   * @param {number} [opts.utcOffset] time zone (ms) used to cut daily and longer bars
+   * @param {number|object} [opts.utcOffset] time zone used to cut daily and longer bars: a fixed offset (ms) or a TimeZone
    * @param {number} [opts.ticks]     approximate number of ticks to synthesize
    * @param {number} [opts.fineDays]  how many recent days are kept as 1-minute bars
+   * @param {number} [opts.page]      serve the history in pages: `history()` returns only the latest `page` bars and
+   *   `older()` the ones before (0, the default, returns everything at once)
    */
-  constructor({ utcOffset = 0, ticks = 1_200_000, fineDays = 60 } = {}) {
+  constructor({ utcOffset = 0, ticks = 1_200_000, fineDays = 60, page = 0 } = {}) {
     this.utcOffset = utcOffset;
+    this.page = Math.max(0, Math.floor(page) || 0);
     this.tickTarget = ticks;
     this.fineDays = fineDays;
     this.speed = 20;
@@ -80,7 +88,7 @@ export class DemoFeed {
     const simTime = Math.min(end, cal.session(lastStart)[1], lastStart + HOUR);
     const spanOf = (i) => (i === n - 1 ? simTime : Math.min(coarse.time[i] + HOUR, cal.session(coarse.time[i])[1])) - coarse.time[i];
     const fine = expandBars(sim, sym.seed, coarse, from, spanOf);
-    st = { sym, sim, coarse, fine, ticks: null, simTime, carry: 0 };
+    st = { sym, sim, coarse, fine, fineFrom: from, ticks: null, tickFrom: 0, simTime, carry: 0 };
     this.#states.set(symbolId, st);
     return st;
   }
@@ -89,13 +97,35 @@ export class DemoFeed {
     if (!st.ticks) {
       const perBar = 600;
       const from = Math.max(0, st.fine.length - Math.ceil(this.tickTarget / perBar));
+      st.tickFrom = from;
       st.ticks = synthesizeTicks(st.sim, st.sym.seed, st.fine, from, st.simTime, perBar);
     }
     return st.ticks;
   }
 
-  /** Return the history. */
+  /** Return the history (with `page` set, its latest page; `older()` has the rest). */
   async history(symbolId, tfId) {
+    const all = this.#history(symbolId, tfId);
+    if (!this.page || all.length <= this.page) return all;
+    this.#paged = { symbolId, tfId, all };
+    return all.slice(all.length - this.page);
+  }
+
+  /**
+   * Bars older than `before`, at most `count` of them (optional for a feed: the chart asks for them as the
+   * user scrolls back, see `chart.setHistoryLoader`). An empty result means there are no more.
+   */
+  async older(symbolId, tfId, before, count) {
+    if (!this.page) return new BarData(16);
+    const p = this.#paged;
+    const all = p && p.symbolId === symbolId && p.tfId === tfId ? p.all : (this.#paged = { symbolId, tfId, all: this.#history(symbolId, tfId) }).all;
+    const end = all.lowerBound(before);
+    return all.slice(Math.max(0, end - Math.max(1, count)), end);
+  }
+
+  #paged = null;
+
+  #history(symbolId, tfId) {
     const tf = timeframeById.get(tfId);
     const st = this.#state(symbolId);
     if (st.static) return resample([st.base], tf, this.utcOffset);
@@ -104,6 +134,23 @@ export class DemoFeed {
     if (tf.ms < MIN) return resample([this.#ticks(st)], tf, this.utcOffset);
     if (tf.ms < HOUR) return resample([st.fine], tf, this.utcOffset);
     return resample([st.coarse], tf, this.utcOffset);
+  }
+
+  /**
+   * The finest data there is for replaying a timeframe, in time order and without overlap: hourly bars for the
+   * old part, 1-minute bars after that, ticks for the most recent part (see Replay). Optional for a feed:
+   * without it a replay shows the bars of `history()` one at a time.
+   * @returns {BarData[]}
+   */
+  replaySources(symbolId, tfId) {
+    const tf = timeframeById.get(tfId);
+    const st = this.#state(symbolId);
+    if (st.static) return [st.base];
+    const ticks = this.#ticks(st);
+    if (tf.ticks || tf.ms < MIN) return [ticks];
+    const fine = st.fine.slice(0, st.tickFrom);
+    if (tf.ms < HOUR) return [fine, ticks];
+    return [st.coarse.slice(0, st.fineFrom), fine, ticks];
   }
 
   /** Number of ticks held (0 if none have been synthesized yet). */

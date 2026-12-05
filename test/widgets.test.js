@@ -45,7 +45,7 @@ test('quotes: last price, daily change, and sharing between watchers', async () 
   const d = new BarData();
   d.push(0, 9, 11, 9, 10, 1);
   d.push(DAY, 10, 13, 10, 12, 1);
-  assert.deepEqual(quoteFrom(d), { last: 12, prev: 10, change: 2, pct: 20, time: DAY });
+  assert.deepEqual(quoteFrom(d), { last: 12, prev: 10, change: 2, pct: 20, time: DAY, turnover: 10 });
   assert.equal(quoteFrom(new BarData()), null);
 
   const feed = new DemoFeed({ ticks: 5000, fineDays: 2 });
@@ -117,4 +117,33 @@ test('h: aria states are written as "true" / "false", and null children are left
   } finally {
     globalThis.document = saved;
   }
+});
+
+test('heatmap tiles: sized by turnover (softened), shaded by the daily change, direction in words as well as color', async () => {
+  const { heat, heatmapTiles } = await import('../src/widgets/heatmap.js');
+  assert.deepEqual([heat(0), heat(1.5), heat(-3), heat(-9), heat(1, 2), heat(1, 0)], [0, 0.5, 1, 1, 0.5, 1 / 3]);
+  const colors = { up: '#cc3300', down: '#003399' };
+  const quotes = [
+    { symbol: 'A', last: 10, pct: 1.5, turnover: 100 },
+    { symbol: 'B', last: 20.5, pct: -6, turnover: 10_000 },
+    undefined, // a symbol whose quote has not arrived yet
+    { symbol: 'C', last: 5, pct: 0, turnover: 0 },
+  ];
+  const tiles = heatmapTiles(quotes, { colors, precision: (id) => (id === 'B' ? 1 : 0) });
+  assert.deepEqual(tiles.map((t) => t.id), ['B', 'A', 'C'], 'largest first; the missing quote is left out');
+  assert.deepEqual(tiles.map((t) => t.value), [100, 10, 1]);
+  assert.equal(tiles[0].fill, 'rgba(0,51,153,0.6)', 'a fall beyond the scale: the deepest shade of the down color');
+  assert.equal(tiles[1].fill, 'rgba(204,51,0,0.35)');
+  assert.equal(tiles[2].fill, 'rgba(204,51,0,0.1)');
+  assert.deepEqual(tiles[0].lines.map((l) => l.text), ['B', '▼ 6.00%', '20.5']);
+  assert.equal(tiles[1].lines[1].text, '▲ 1.50%');
+  assert.deepEqual(heatmapTiles(quotes, { colors, size: 'equal' }).map((t) => t.value), [1, 1, 1]);
+});
+
+test('quoteFrom: the turnover is that of the last complete day', () => {
+  const d = new BarData();
+  d.push(0, 10, 11, 9, 10, 100);
+  assert.equal(quoteFrom(d).turnover, 1000);
+  d.push(86_400_000, 10, 12, 10, 12, 7);
+  assert.equal(quoteFrom(d).turnover, 1000);
 });

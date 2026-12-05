@@ -14,6 +14,7 @@ import { formatDateTime } from './format.js';
 import { t } from './i18n.js';
 import { applyThemeVars, ensureStyles } from './styles.js';
 import { contrastText, resolveColor, resolveTheme, withAlpha } from './theme.js';
+import { offsetAt, resolveZone } from './timezone.js';
 
 const OVERLAY = 1;
 const BASE = 2;
@@ -34,9 +35,10 @@ let lineUid = 0;
  *   chart.markers        shapes with a short text above or below bars (journal pins, dividends, events), see BarMarkers
  *   chart.addPriceLine()  horizontal lines such as an average cost, a target or a stop
  *
- * Events: 'crosshair' 'range' 'data' 'indicators' 'type' 'tool' 'drawings'
+ * Events: 'crosshair' 'range' 'data' 'history' 'indicators' 'type' 'tool' 'drawings'
  *           'drawing:select' 'indicator:settings' 'theme' 'frame'
  *           'trades' 'trade:hover' 'trade:click' 'markers' 'marker:hover' 'marker:click'
+ *           'priceline:drag' 'priceline:change' ({ line, price, from }) 'timezone'
  */
 export class Chart extends EventEmitter {
   /**
@@ -45,7 +47,9 @@ export class Chart extends EventEmitter {
    * @param {string} [options.type='candlestick'] main series type (an id in seriesTypes)
    * @param {string|object} [options.theme='light'] 'light' (paper) | 'dark' (ink)
    * @param {string|{up:string, down:string}} [options.scheme='wa'] candle colors ('wa' | 'intl' | 'sumi'), or your own pair of colors
-   * @param {number} [options.utcOffset] display time zone offset in ms. Defaults to the local time zone
+   * @param {string|number|object} [options.timeZone] time zone that times are shown in and calendars follow: an IANA
+   *   name ('America/New_York'; summer time is followed), a fixed offset from UTC in ms, or a TimeZone. Defaults to the device's zone
+   * @param {number} [options.utcOffset] a fixed offset in ms; the older spelling of `timeZone` (which wins when both are given)
    * @param {boolean} [options.overlayLabels=false] also show last-value labels for indicators overlaid on the main pane
    *
    * Formatting hooks, for hosts that have their own number and date formats (all optional):
@@ -74,10 +78,10 @@ export class Chart extends EventEmitter {
       type: 'candlestick',
       theme: 'light',
       scheme: 'wa',
-      utcOffset: -new Date().getTimezoneOffset() * 60_000,
       ...options,
     };
-    this.utcOffset = this.options.utcOffset;
+    /** The time zone: a fixed offset (ms) or a TimeZone. Read an offset with `offsetAt(chart.zone, time)`. */
+    this.zone = resolveZone(this.options.timeZone ?? this.options.utcOffset);
     this.theme = resolveTheme(this.options.theme, this.options.scheme);
     this.symbol = { name: '', description: '', precision: 2 };
     this.timeframeLabel = '';
@@ -120,7 +124,7 @@ export class Chart extends EventEmitter {
     this.panes[0].add(this.main);
     this.main.attach(this, this.panes[0]);
     this.main.setData(this.data);
-    this.timeScale.setData(this.data, this.utcOffset);
+    this.timeScale.setData(this.data, this.zone);
     if (this.options.rightOffset !== undefined) this.timeScale.rightOffset = this.options.rightOffset;
 
     this.drawings = new DrawingManager(this);
@@ -161,7 +165,26 @@ export class Chart extends EventEmitter {
   #marks = [];
   #anim = null;
   #fit = null;
+  #history = { loader: null, busy: false, done: false, token: 0 };
   #destroyed = false;
+
+  /* ───────────── Time zone ───────────── */
+
+  /** The zone's offset from UTC (ms) at the latest bar. With an IANA zone it differs by date: see `zone`. */
+  get utcOffset() {
+    const n = this.data.length;
+    return offsetAt(this.zone, n ? this.data.time[n - 1] : Date.now());
+  }
+
+  /** Show times in another zone (an IANA name, a fixed offset in ms, or a TimeZone). The bars themselves are the host's. */
+  setTimeZone(zone) {
+    this.zone = resolveZone(zone);
+    this.timeScale.setData(this.data, this.zone);
+    for (const ind of this.indicators) ind.setData(this.data);
+    this.revision++;
+    this.emit('timezone', this.zone);
+    this.invalidate();
+  }
 
   /* ───────────── Data ───────────── */
 
@@ -177,25 +200,94 @@ export class Chart extends EventEmitter {
   /**
    * Replace all data.
    * @param {BarData} data
-   * @param {{ keepView?: boolean }} [opts] keepView: keep the time at the right edge (for timeframe switches)
+   * @param {{ keepView?: boolean, keepZoom?: boolean }} [opts] keepView: keep the time at the right edge (for
+   *   timeframe switches). keepZoom: keep the bar spacing (for data that is the same series cut somewhere else, as in a replay)
    */
-  setData(data, { keepView = false } = {}) {
+  setData(data, { keepView = false, keepZoom = false } = {}) {
     const ts = this.timeScale;
     const anchor = keepView && this.data.length && !ts.atRealtime ? ts.indexToTime(ts.rightIndex) : null;
     this.data = data;
     this.#dirtyFrom = Infinity;
     this.#anim = null;
-    ts.setData(data, this.utcOffset);
+    ts.setData(data, this.zone);
     for (const pane of this.panes) for (const item of pane.items) item.setData(data);
     this.trades.dataChanged();
     this.markers.dataChanged();
     this.panes[0].scale.auto = true;
-    ts.maxSpacing = 80;
-    ts.barSpacing = 8;
+    if (!keepZoom) {
+      ts.maxSpacing = 80;
+      ts.barSpacing = 8;
+    }
     ts.rightIndex = anchor === null ? ts.realtimeIndex : ts.timeToIndex(anchor);
     this.revision++;
+    this.#history.token++;
+    this.#history.busy = false;
+    this.#history.done = false;
     this.emit('data', data);
     this.invalidate();
+  }
+
+  /**
+   * Put older bars in front of the data (history that is loaded as the user scrolls back). The view stays on
+   * the bars it shows; drawings, trades and markers are kept by time, so they stay where they are.
+   * Bars that are not older than the first bar are ignored.
+   * @param {BarData | {time:number, open:number, high:number, low:number, close:number, volume?:number}[]} older in time order
+   * @returns {number} bars added
+   */
+  prepend(older) {
+    const d = this.data;
+    const rows = older instanceof BarData ? older : BarData.from(Array.isArray(older) ? older : []);
+    const m = d.length ? d.prepend(rows, rows.lowerBound(d.time[0])) : d.prepend(rows);
+    if (!m) return 0;
+    const ts = this.timeScale;
+    ts.setData(d, this.zone);
+    ts.rightIndex += m;
+    if (this.#anim) {
+      this.#anim.from.rightIndex += m;
+      this.#anim.to.rightIndex += m;
+    }
+    if (this.crosshair.index >= 0) this.crosshair.index += m;
+    this.#dirtyFrom = Infinity;
+    for (const pane of this.panes) for (const item of pane.items) item.setData(d);
+    this.trades.dataChanged();
+    this.markers.dataChanged();
+    this.revision++;
+    this.emit('data', d);
+    this.invalidate();
+    return m;
+  }
+
+  /**
+   * Load history on demand. `loader({ before, count })` is called when the first bar comes within a screen of
+   * the left edge; it returns (or resolves to) the bars older than `before` (a BarData or an array of bars,
+   * about `count` of them is enough), which are put in front with `prepend()`. Nothing, or no older bars, means
+   * there is no more: the loader is not asked again until the data is replaced. Pass null to remove it.
+   * 'history' ({ added, done }) is emitted after each answer.
+   */
+  setHistoryLoader(loader) {
+    this.#history = { loader: typeof loader === 'function' ? loader : null, busy: false, done: false, token: this.#history.token + 1 };
+    this.invalidate();
+  }
+
+  #requestHistory() {
+    const h = this.#history;
+    const data = this.data;
+    if (!h.loader || h.busy || h.done || !data.length) return;
+    const [from, to] = this.timeScale.visibleRange();
+    const span = Math.max(1, to - from);
+    if (from > span) return; // more than a screen of bars is still waiting on the left
+    h.busy = true;
+    const token = h.token;
+    const settle = (bars, failed) => {
+      if (this.#history !== h || h.token !== token || this.data !== data || this.#destroyed) return;
+      h.busy = false;
+      const added = bars ? this.prepend(bars) : 0;
+      if (!added) h.done = true;
+      this.emit('history', { added, done: h.done, error: failed ?? null });
+    };
+    Promise.resolve()
+      .then(() => h.loader({ before: data.time[0], count: Math.ceil(Math.max(span * 2, 200)) }))
+      .then(settle, (error) => settle(null, error));
   }
 
   /**
@@ -281,6 +373,38 @@ export class Chart extends EventEmitter {
     this.indicators.push(ind);
     this.#structureChanged();
     return ind;
+  }
+
+  /**
+   * Overlay another series (another symbol, a benchmark) for comparison: a line of its closes that starts where
+   * the main series stands at the left edge of the view, so the two read as relative performance. On the
+   * percent scale (`setScaleMode('percent')`) the axis shows the change of both.
+   * The data is lined up with the chart's bars by time, on every timeframe; a market that is closed keeps its last close.
+   * @param {BarData} data the other series (ideally on the same timeframe)
+   * @param {{ name?: string, color?: string|number, precision?: number }} [opts]
+   * @returns {Indicator} remove it with removeIndicator(), restyle it with updateIndicator(c, null, { value: { color } })
+   */
+  addComparison(data, { name = '', color, precision = 2 } = {}) {
+    const count = this.theme.palette.length;
+    const used = new Set(this.indicators.filter((i) => i.def.id === 'compare').map((i) => i.styles.value?.color));
+    let pick = color;
+    for (let k = 0; pick === undefined && k < count; k++) if (!used.has((3 + k) % count)) pick = (3 + k) % count;
+    return this.addIndicator('compare', { source: data, label: name, precision }, { value: { color: pick ?? 3 } });
+  }
+
+  /** Replace a comparison's data (after a timeframe switch, say). */
+  updateComparison(comparison, data) {
+    this.updateIndicator(comparison, { source: data });
+  }
+
+  /**
+   * Recalculate an indicator from bar `from` on (the last bar by default): for indicators that read something
+   * outside the bars which changed, such as a comparison whose own data got a new tick.
+   */
+  refreshIndicator(ind, from = this.data.length - 1) {
+    if (!this.indicators.includes(ind)) return;
+    ind.update(Math.max(0, from));
+    this.invalidate();
   }
 
   /** Give single-line overlays an unused categorical color so lines of the same color do not pile up. */
@@ -486,10 +610,15 @@ export class Chart extends EventEmitter {
    *   shown; one far away would only flatten the candles, so it is left out of the scale and drawn only if it falls in range)
    * @param {boolean} [options.box=false] print the title in a box on the line at the right edge (the plot's surface color, the
    *   line's color as its border, plain text inside) instead of as colored text above the line. Boxes keep clear of each other
+   * @param {boolean} [options.draggable=false] let the user drag the line up and down (a stop, a target, an alert). The price
+   *   snaps to the tick size and stays inside `min` / `max` when given; the price scale holds still during the drag.
+   *   'priceline:drag' ({ line, price, from }) is emitted while it moves and 'priceline:change' once when it is let go
+   * @param {number} [options.min] lowest price a drag can reach
+   * @param {number} [options.max] highest price a drag can reach
    * @returns {object} the line; pass it to updatePriceLine() / removePriceLine()
    */
   addPriceLine(options) {
-    const line = { id: `p${++lineUid}`, price: NaN, title: '', color: null, dash: [5, 4], width: 1, axisLabel: true, autoscale: false, ...options };
+    const line = { id: `p${++lineUid}`, price: NaN, title: '', color: null, dash: [5, 4], width: 1, axisLabel: true, autoscale: false, draggable: false, ...options };
     this.priceLines.push(line);
     this.invalidate();
     return line;
@@ -649,6 +778,7 @@ export class Chart extends EventEmitter {
     const t0 = performance.now();
     this.#stepAnimation(now);
     this.#flushData();
+    this.#requestHistory();
     const dirty = this.#dirty;
     this.#dirty = 0;
     if (dirty & LAYOUT) this.#layout();
@@ -1007,7 +1137,7 @@ export class Chart extends EventEmitter {
 
     const time = ts.indexToTime(c.index);
     const interval = this.data.interval;
-    const label = this.options.formatTime?.(time, { kind: 'crosshair', interval }) ?? formatDateTime(time, this.utcOffset, interval);
+    const label = this.options.formatTime?.(time, { kind: 'crosshair', interval }) ?? formatDateTime(time, this.zone, interval);
     const tw = ctx.measureText(label).width + 16;
     const tx = Math.max(0, Math.min(plotW - tw, X - tw / 2));
     ctx.fillStyle = theme.tagBg;
@@ -1068,7 +1198,7 @@ export class Chart extends EventEmitter {
     return {
       type: this.type,
       scaleMode: this.scaleMode,
-      indicators: this.indicators.map((i) => i.serialize()),
+      indicators: this.indicators.filter((i) => !i.def.transient).map((i) => i.serialize()),
       drawings: this.drawings.serialize(),
     };
   }

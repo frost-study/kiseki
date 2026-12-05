@@ -1,4 +1,5 @@
 import { BarData } from '../core/BarData.js';
+import { offsetAt, wallToUtc } from '../core/timezone.js';
 
 const SEC = 1000;
 const MIN = 60_000;
@@ -43,20 +44,29 @@ export const TIMEFRAMES = [
 export const timeframeById = new Map(TIMEFRAMES.map((tf) => [tf.id, tf]));
 
 /**
- * Start time of the bucket that t belongs to. Days, weeks and months follow the calendar shifted by offset (ms).
+ * Start time of the bucket that t belongs to. Days, weeks and months follow the calendar of `offset`: a fixed
+ * offset from UTC in ms, or a TimeZone (so a day that is 23 or 25 hours long is still one bar).
  */
 export function bucketStart(t, tf, offset = 0) {
+  if (!tf.unit && tf.ms < DAY) return Math.floor(t / tf.ms) * tf.ms;
+  const wall = t + offsetAt(offset, t);
+  let start;
   if (tf.unit === 'month') {
-    const d = new Date(t + offset);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - offset;
-  }
-  if (tf.unit === 'week') {
-    const day = Math.floor((t + offset) / DAY);
+    const d = new Date(wall);
+    start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+  } else if (tf.unit === 'week') {
+    const day = Math.floor(wall / DAY);
     const sinceMonday = (((day + 3) % 7) + 7) % 7; // 1970-01-01 was a Thursday
-    return (day - sinceMonday) * DAY - offset;
-  }
-  if (tf.ms >= DAY) return Math.floor((t + offset) / tf.ms) * tf.ms - offset;
-  return Math.floor(t / tf.ms) * tf.ms;
+    start = (day - sinceMonday) * DAY;
+  } else start = Math.floor(wall / tf.ms) * tf.ms;
+  return wallToUtc(offset, start);
+}
+
+/** Start of the bucket after the one that starts at `start` (calendar buckets differ in length). */
+export function nextBucket(start, tf, offset = 0) {
+  if (!tf.unit && tf.ms < DAY) return start + tf.ms;
+  // Far enough into the next bucket to be past it whatever the month's length or the day's (23 to 25 hours).
+  return bucketStart(start + tf.ms + (tf.unit === 'month' ? 2 * DAY : DAY / 2), tf, offset);
 }
 
 /**

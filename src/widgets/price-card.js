@@ -13,6 +13,7 @@ import { t } from '../core/i18n.js';
 import { h } from './dom.js';
 import { loadRange, rangeById, rangeStats } from './ranges.js';
 import { flag, getFeed, mountWidget, onLocaleChange, setWidgetLocale } from './shared.js';
+import { resolveZone } from '../core/timezone.js';
 
 export function createPriceCardWidget(container, options = {}) {
   const feed = options.feed ?? getFeed();
@@ -21,7 +22,7 @@ export function createPriceCardWidget(container, options = {}) {
   const symbol = feed.symbol(options.symbol) ? options.symbol : feed.symbols[0].id;
   const info = feed.symbol(symbol);
   const range = rangeById(options.range);
-  const utcOffset = -new Date().getTimezoneOffset() * 60_000;
+  const utcOffset = resolveZone(options.timeZone);
 
   const el = {
     desc: h('span', { class: 'desc' }),
