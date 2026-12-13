@@ -33,7 +33,7 @@ import { EventEmitter } from '../core/EventEmitter.js';
  *                    path reaches before either of them still fills first. A level the position opened beyond
  *                    (the entry gapped past it) triggers at once, at the price there is.
  *   Attached levels  An order can carry its own stop and target (`attach`), as distances from the price it fills
- *                    at. They are set the moment the order opens or reverses a position, and stand from that
+ *                    at (or as fixed prices). They are set the moment the order opens or reverses a position, and stand from that
  *                    fill on: the rest of the bar the entry filled in can already hit them. That is not a look
  *                    ahead, since the distances were fixed before the entry and the prices come after it; it is
  *                    what a bracket order does. (An order that only adds to a position leaves the levels alone.)
@@ -83,10 +83,16 @@ function triggerOn(order, cur, to, up) {
 /** Quantities closer than this fraction are the same (float sums of fractional lots). */
 const QTY_EPS = 1e-9;
 
-/** An order's attached stop and target as plain data: `{ stop, target }`, each `{ distance }`, `{ percent }` or null. */
+/** An order's attached stop and target as plain data: `{ stop, target }`, each `{ distance }`, `{ percent }`, `{ price }` or null. */
 function attached(attach) {
   if (!attach || typeof attach !== 'object') return null;
-  const level = (v) => (v && Number(v.percent) > 0 ? { percent: Number(v.percent) } : v && Number(v.distance) > 0 && Number.isFinite(Number(v.distance)) ? { distance: Number(v.distance) } : null);
+  const level = (v) => {
+    if (!v || typeof v !== 'object') return null;
+    if (Number(v.percent) > 0) return { percent: Number(v.percent) };
+    if (Number(v.distance) > 0 && Number.isFinite(Number(v.distance))) return { distance: Number(v.distance) };
+    // A price fixed in advance (a bracket at a level on the chart), not measured from the fill.
+    return v.price !== null && v.price !== undefined && v.price !== '' && Number.isFinite(Number(v.price)) ? { price: Number(v.price) } : null;
+  };
   const stop = level(attach.stop);
   const target = level(attach.target);
   return stop || target ? { stop, target } : null;
@@ -286,7 +292,7 @@ export class Broker extends EventEmitter {
    * @param {string} [o.tag] carried to the fills and to the trades the order opens
    * @param {boolean} [o.reduceOnly=false] never increase or reverse the position (cut to what is held when it fills)
    * @param {{stop?: object, target?: object}} [o.attach] a stop and a target for the position this order opens,
-   *   each `{ distance }` (price units) or `{ percent }` (of the fill price) away from the fill
+   *   each `{ distance }` (price units) or `{ percent }` (of the fill price) away from the fill, or `{ price }` (a level)
    * @returns {object} the order: { id, side, qty, type, price, tag, reduceOnly, attach, status, submitted, filled?, reason? }
    */
   submit({ side, qty, type = 'market', price, tag = null, reduceOnly = false, attach = null } = {}) {
@@ -348,15 +354,18 @@ export class Broker extends EventEmitter {
     this.emit('order', order);
   }
 
-  /** Protective stop for the whole position (null removes it). Takes part from the next price on. */
+  /**
+   * Protective stop for the whole position (null removes it). Takes part from the next price on. The level is
+   * held on the tick grid (the nearest tick), so what is shown and what triggers are the same price.
+   */
   setStop(price) {
-    this.#stop = price === null || price === undefined || !Number.isFinite(+price) ? null : +price;
+    this.#stop = price === null || price === undefined || !Number.isFinite(+price) ? null : this.#round(+price, 0);
     this.#stopSince = this.#clock;
   }
 
-  /** Protective target for the whole position (null removes it). Takes part from the next price on. */
+  /** Protective target for the whole position (null removes it), on the tick grid. Takes part from the next price on. */
   setTarget(price) {
-    this.#target = price === null || price === undefined || !Number.isFinite(+price) ? null : +price;
+    this.#target = price === null || price === undefined || !Number.isFinite(+price) ? null : this.#round(+price, 0);
     this.#targetSince = this.#clock;
   }
 
@@ -637,12 +646,13 @@ export class Broker extends EventEmitter {
     if (order?.attach && after === dir && before !== after) {
       const base = this.#position.avgPrice;
       const { stop, target } = order.attach;
+      const at = (spec, sign) => (spec.price !== undefined ? spec.price : base + sign * (spec.percent ? (Math.abs(base) * spec.percent) / 100 : spec.distance));
       if (stop) {
-        this.#stop = this.#round(base - dir * (stop.percent ? (Math.abs(base) * stop.percent) / 100 : stop.distance), 0);
+        this.#stop = this.#round(at(stop, -dir), 0);
         this.#stopSince = this.#clock - 1;
       }
       if (target) {
-        this.#target = this.#round(base + dir * (target.percent ? (Math.abs(base) * target.percent) / 100 : target.distance), 0);
+        this.#target = this.#round(at(target, dir), 0);
         this.#targetSince = this.#clock - 1;
       }
     }

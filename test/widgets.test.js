@@ -147,3 +147,22 @@ test('quoteFrom: the turnover is that of the last complete day', () => {
   d.push(86_400_000, 10, 12, 10, 12, 7);
   assert.equal(quoteFrom(d).turnover, 1000);
 });
+
+test("a chart type's settings: only what the type describes, in range, is kept; the rest is said", async () => {
+  const { typeSettings } = await import('../src/widgets/shared.js');
+  const { seriesTypes } = await import('../src/core/Registry.js');
+  await import('../src/series/orderflow.js');
+  const Footprint = seriesTypes.get('footprint');
+  const problems = [];
+  const kept = typeSettings(Footprint, { unit: 100, mode: 'delta', ratio: '2.5', stacked: 4, summary: false, rowTicks: 2.5, poc: 'yes', color: 'red', cells: 'rainbow', minImbalance: -1 }, problems);
+  assert.deepEqual(kept, { unit: '100', mode: 'delta', ratio: 2.5, stacked: 4, summary: false });
+  assert.equal(problems.length, 5);
+  assert.match(problems.join('\n'), /rowTicks must be a whole number from 0 up to 10000/);
+  assert.match(problems.join('\n'), /poc must be true or false/);
+  assert.match(problems.join('\n'), /there is no setting color; there are mode, unit, /);
+  assert.match(problems.join('\n'), /cells must be one of delta, volume, none/);
+  assert.deepEqual(typeSettings(Footprint, null), {});
+  assert.deepEqual(typeSettings(Footprint, ['unit']), {});
+  assert.deepEqual(typeSettings(seriesTypes.get('candlestick'), { unit: 10 }), {}, 'a type without settings takes none');
+  assert.deepEqual(typeSettings(Footprint, { constructor: 1, __proto__: null }), {});
+});

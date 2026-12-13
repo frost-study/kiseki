@@ -40,8 +40,11 @@ export { FORMULA_FUNCTIONS, FORMULA_SERIES } from './functions.js';
  */
 
 const MAX_DEPTH = 64;
-/** Steps that look over a window of `p` bars, and how many passes over it a bar can take. */
-const WINDOW_WORK = { sma: 1, ema: 1, rma: 1, wma: 1, sum: 1, count: 1, highest: 1, lowest: 1, stdev: 2 };
+/**
+ * Steps that look over a window of `p` bars, and how many passes over it a bar can take. highest and lowest are
+ * not among them: over many bars they keep a queue, so their cost does not grow with the window (indicators/math.js).
+ */
+const WINDOW_WORK = { sma: 1, ema: 1, rma: 1, wma: 1, sum: 1, count: 1, stdev: 2 };
 /** A Map, not an object: a name such as `constructor` must not find anything inherited. */
 const LITERALS = new Map([['true', [1, 'bool']], ['false', [0, 'bool']], ['na', [NaN, 'any']]]);
 const WORDS = new Set(['and', 'or', 'not']);

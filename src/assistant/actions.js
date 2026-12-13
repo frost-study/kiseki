@@ -12,12 +12,15 @@
 import { drawingTools, indicators as indicatorDefs, seriesTypes, strategies } from '../core/Registry.js';
 import { offsetAt, wallToUtc } from '../core/timezone.js';
 import { TIMEFRAMES, timeframeById } from '../data/timeframes.js';
-import { FORMULA_FUNCTIONS, FORMULA_SERIES } from '../formula/Formula.js';
+import { FORMULA_FUNCTIONS, FORMULA_SERIES, compileFormula } from '../formula/Formula.js';
 import { BUY_IMBALANCE, SELL_IMBALANCE, findImbalances, niceTicks, rowPrice, stackedImbalances } from '../orderflow/footprint.js';
 import { OrderFlow } from '../orderflow/OrderFlow.js';
+import { typeSettings } from '../widgets/shared.js';
 import { TOOLS } from './schema.js';
 
 const MAX_ROWS = 500;
+/** Rows a footprint can have (computeFootprint gives nothing above this). */
+const FOOTPRINT_ROWS = 4000;
 const CAPTURE_WIDTH = 1280;
 const byName = new Map(TOOLS.map((tool) => [tool.name, tool]));
 
@@ -121,11 +124,95 @@ async function waitFor(condition, timeout = 6000) {
   return true;
 }
 
-/** Text of a value with a fixed number of decimals, without trailing noise. */
+/**
+ * Text of a value with a fixed number of decimals, without trailing noise. A whole number is written in full: ten
+ * significant digits would cut an epoch-millisecond time.
+ */
 function num(value, digits) {
   if (!Number.isFinite(value)) return '';
-  return digits === undefined ? String(+value.toPrecision(10)) : value.toFixed(digits);
+  if (digits === undefined) return Number.isInteger(value) ? String(value) : String(+value.toPrecision(10));
+  return value.toFixed(digits);
 }
+
+/** A statistic: six significant digits, and at least two decimals for large numbers (a price of 41,234.57). */
+function stat(value) {
+  if (!Number.isFinite(value)) return '';
+  if (Number.isInteger(value)) return String(value);
+  const magnitude = Math.floor(Math.log10(Math.abs(value)));
+  return String(+value.toPrecision(Math.min(15, Math.max(6, magnitude + 3))));
+}
+
+/** A CSV field: quoted when it holds a comma, a quote or a line break (a formula's text names its column). */
+const csvField = (value) => (/[",\n]/.test(value) ? `"${String(value).replace(/"/g, '""')}"` : String(value));
+
+/** Pearson correlation of paired values (NaN with fewer than three pairs or no spread). */
+function correlation(xs, ys) {
+  const n = xs.length;
+  if (n < 3) return NaN;
+  let mx = 0;
+  let my = 0;
+  for (let k = 0; k < n; k++) {
+    mx += xs[k];
+    my += ys[k];
+  }
+  mx /= n;
+  my /= n;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let k = 0; k < n; k++) {
+    const dx = xs[k] - mx;
+    const dy = ys[k] - my;
+    sxy += dx * dy;
+    sxx += dx * dx;
+    syy += dy * dy;
+  }
+  return sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : NaN;
+}
+
+/** Count, mean, median, sample standard deviation, extremes (with the bar each was on), sum, first and last of values[at[k]]. */
+function describe(values, at) {
+  const list = [];
+  let unknown = 0;
+  let sum = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  let minAt = -1;
+  let maxAt = -1;
+  let first = NaN;
+  let last = NaN;
+  for (const i of at) {
+    const v = values[i];
+    if (!Number.isFinite(v)) {
+      unknown++;
+      continue;
+    }
+    if (!list.length) first = v;
+    last = v;
+    list.push(v);
+    sum += v;
+    if (v < min) {
+      min = v;
+      minAt = i;
+    }
+    if (v > max) {
+      max = v;
+      maxAt = i;
+    }
+  }
+  const n = list.length;
+  const mean = n ? sum / n : NaN;
+  let squares = 0;
+  for (const v of list) squares += (v - mean) ** 2;
+  list.sort((a, b) => a - b);
+  const median = n ? (n % 2 ? list[n >> 1] : (list[n / 2 - 1] + list[n / 2]) / 2) : NaN;
+  return { count: n, unknown, mean, median, stdev: n > 1 ? Math.sqrt(squares / (n - 1)) : NaN, min: n ? min : NaN, minAt, max: n ? max : NaN, maxAt, sum, first, last };
+}
+
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MAX_VALUES = 8;
+const MAX_GROUPS = 400;
 
 /** The values an indicator holds for bar i, by plot key. */
 function plotKeys(ind) {
@@ -160,7 +247,7 @@ export function createActions(widget) {
     const n = d.length;
     if (!n) return null;
     const i = n - 1;
-    return { time: iso(d.time[i]), open: +price(d.open[i]), high: +price(d.high[i]), low: +price(d.low[i]), close: +price(d.close[i]), volume: d.volume[i] };
+    return { time: iso(d.time[i]), open: +price(d.open[i]), high: +price(d.high[i]), low: +price(d.low[i]), close: +price(d.close[i]), volume: +num(d.volume[i]) };
   }
 
   function visible() {
@@ -182,6 +269,8 @@ export function createActions(widget) {
       symbols: feed.symbols.map((s) => ({ id: s.id, description: s.description, ...(s.static ? { imported: true } : {}) })),
       timeframes: feed.timeframes(state.symbol),
       chartTypes: seriesTypes.list().filter((s) => !s.hidden).map((s) => s.id),
+      // The types with settings of their own (set_chart_type's options): key → { kind, options or range, default }.
+      chartTypeSettings: Object.fromEntries(seriesTypes.list().filter((s) => !s.hidden && s.settings).map((s) => [s.id, settingsOf(s)])),
       indicators: indicatorDefs
         .list()
         .filter((def) => !def.hidden)
@@ -214,8 +303,11 @@ export function createActions(widget) {
     };
   }
 
-  /** The practice account in a few numbers (null when no practice is on). */
-  function account() {
+  /**
+   * The practice account in a few numbers (null when no practice is on). `full`: also what it costs to trade (the
+   * tester's commission and slippage) and the fees paid, so that profit = closedProfit + openProfit − feesPaid.
+   */
+  function account(full = false) {
     const practice = widget.practice;
     const broker = practice?.active ? practice.broker : null;
     if (!broker) return null;
@@ -229,6 +321,16 @@ export function createActions(widget) {
       openProfit: +num(broker.unrealized, 2),
       waitingOrders: broker.orders.length,
       fills: broker.fills.length,
+      ...(full ? costsOf(broker) : {}),
+    };
+  }
+
+  function costsOf(broker) {
+    const { commission, fee, slippage, tickSize } = broker.options;
+    return {
+      closedProfit: +num(broker.realized, 2),
+      feesPaid: +num(broker.costs, 2),
+      costs: { commissionPercent: +num(commission * 100, 6), slippageTicks: tickSize > 0 ? +num(slippage / tickSize, 4) : 0, ...(fee ? { feePerFill: fee } : {}) },
     };
   }
 
@@ -242,6 +344,7 @@ export function createActions(widget) {
       description: sym?.description,
       timeframe: state.tf,
       chartType: chart.type,
+      ...(typeOptions(chart.type) ? { chartTypeOptions: typeOptions(chart.type) } : {}),
       timeZone: zoneName(),
       bars: chart.data.length,
       last: lastBar(),
@@ -319,7 +422,9 @@ export function createActions(widget) {
     if (!columns.length) return fail(`${ind.def.id} has no values to read`);
     const digits = ind.def.precision === 'inherit' ? precision() : Number.isInteger(ind.def.precision) ? ind.def.precision : undefined;
     const n = d.length;
-    const lines = [`time,${keys.map((k) => k.key).join(',')}`];
+    // A formula's outputs carry the names it gave them (`k = stoch(14)`, or the text of a bare expression).
+    const named = new Map((ind.def.formula?.outputs ?? []).map((o) => [o.key, o.name]));
+    const lines = [`time,${keys.map((k) => csvField(named.get(k.key) || k.key)).join(',')}`];
     for (let i = Math.max(0, n - last); i < n; i++) lines.push(`${iso(d.time[i])},${columns.map((c) => num(c[i], digits)).join(',')}`);
     return text(lines.join('\n'));
   }
@@ -361,10 +466,45 @@ export function createActions(widget) {
     return text({ timeframe: state.tf, bars: chart.data.length, visible: visible() });
   }
 
-  function setChartType({ type }) {
+  function setChartType({ type, options }) {
     if (!seriesTypes.has(type)) return fail(`no chart type ${type}; there are ${seriesTypes.list().map((s) => s.id).join(', ')}`);
+    const Type = seriesTypes.get(type);
+    let values;
+    if (options !== undefined) {
+      if (!Type.settings) return fail(`${type} has no settings; the types that have some are ${seriesTypes.list().filter((T) => T.settings && !T.hidden).map((T) => T.id).join(', ') || 'none'}`);
+      if (!widget.setTypeOptions) return fail('this chart cannot change the settings of a chart type');
+      const problems = [];
+      values = options === null ? null : typeSettings(Type, options, problems);
+      if (problems.length) return fail(`${problems.join('; ')}. ${type} takes ${JSON.stringify(settingsOf(Type))}`);
+    }
+    // The settings first: the type is then drawn once, with them.
+    if (options !== undefined) widget.setTypeOptions(values, type);
     widget.setType(type);
-    return text({ chartType: chart.type });
+    const changed = typeOptions(type);
+    return text({ chartType: chart.type, ...(changed ? { options: changed } : {}) });
+  }
+
+  /** What a chart type can be set to: key → { kind, options or range, default }. */
+  function settingsOf(Type) {
+    return Object.fromEntries(
+      Object.entries(Type.settings ?? {}).map(([key, spec]) => {
+        const out = { kind: spec.type === 'select' ? 'choice' : spec.type };
+        if (spec.type === 'select') out.options = spec.options.map(([id]) => id);
+        if (spec.min !== undefined) out.min = spec.min;
+        if (spec.max !== undefined) out.max = spec.max;
+        out.default = Type.defaults?.[key];
+        return [key, out];
+      }),
+    );
+  }
+
+  /** The settings of a chart type that differ from its defaults (null when none do). */
+  function typeOptions(id) {
+    const Type = seriesTypes.has(id) ? seriesTypes.get(id) : null;
+    if (!Type?.settings) return null;
+    const kept = typeSettings(Type, state.typeOptions?.[id]);
+    const changed = Object.fromEntries(Object.entries(kept).filter(([key, value]) => value !== Type.defaults?.[key]));
+    return Object.keys(changed).length ? changed : null;
   }
 
   function styles(colors) {
@@ -393,7 +533,7 @@ export function createActions(widget) {
 
   function removeIndicator({ ref }) {
     const list = ref === 'all' ? chart.indicators.filter((i) => i.def.id !== 'compare') : [findIndicator(ref)].filter(Boolean);
-    if (!list.length) return fail(ref === 'all' ? 'there are no indicators' : `no indicator ${ref} on the chart`);
+    if (!list.length) return ref === 'all' ? text('there were no indicators to remove') : fail(`no indicator ${ref} on the chart`);
     for (const ind of list) chart.removeIndicator(ind);
     return text(`removed ${list.map((i) => `${i.def.id} (${i.id})`).join(', ')}`);
   }
@@ -407,10 +547,20 @@ export function createActions(widget) {
     return text({ ref: item.id, tool, points: item.points.map((p) => ({ time: iso(p.t), price: +price(p.p) })) });
   }
 
+  function updateDrawing({ ref, points, color }) {
+    const item = chart.drawings.items.find((it) => it.id === ref);
+    if (!item) return fail(`no drawing ${ref}; get_chart_state lists the drawings with their refs`);
+    if (points === undefined && color === undefined) return fail('give the new points, a color, or both');
+    if (points && points.length !== item.points.length) return fail(`${item.tool} has ${item.points.length} point${item.points.length > 1 ? 's' : ''}; give all ${item.points.length}, not ${points.length}`);
+    const moved = points?.map((p) => ({ t: time(p.time), p: p.price }));
+    if (!chart.drawings.update(item, { ...(moved ? { points: moved } : {}), ...(color !== undefined ? { color } : {}) })) return fail(`${ref} could not be changed`);
+    return text({ ref: item.id, tool: item.tool, points: item.points.map((p) => ({ time: iso(p.t), price: +price(p.p) })), ...(item.color != null ? { color: item.color } : {}) });
+  }
+
   function removeDrawing({ ref }) {
     const drawings = chart.drawings;
     if (ref === 'all') {
-      if (!drawings.items.length) return fail('there are no drawings');
+      if (!drawings.items.length) return text('there were no drawings to remove');
       const count = drawings.items.length;
       drawings.clear();
       return text(`removed ${count} drawing${count > 1 ? 's' : ''}`);
@@ -429,7 +579,7 @@ export function createActions(widget) {
   function removePriceLine({ ref }) {
     if (ref === 'all') {
       const count = chart.priceLines.length;
-      if (!count) return fail('there are no price lines');
+      if (!count) return text('there were no price lines to remove');
       chart.removePriceLine();
       return text(`removed ${count} price line${count > 1 ? 's' : ''}`);
     }
@@ -520,7 +670,36 @@ export function createActions(widget) {
     return text({ compare: state.compare, priceScale: chart.scaleMode });
   }
 
-  async function replay({ action, time: at, bars = 1, speed }) {
+  /** Step the replay bar by bar until the practice account gets a fill, at most `cap` bars. */
+  function stepUntilFill(player, cap) {
+    const paper = widget.practice;
+    const broker = paper?.active ? paper.broker : null;
+    if (!broker) return fail("until: 'fill' needs a practice session with something that can fill: place an order with the practice tool first");
+    const flat = broker.position.side === 'flat';
+    if (!broker.orders.length && (flat || (broker.stop == null && broker.target == null))) return fail(`nothing can fill: no order is waiting${flat ? ' and the account is flat' : ', and the position has no stop or target'}`);
+    if (player.playing) player.pause();
+    const start = broker.fills.length;
+    let stepped = 0;
+    let why = `no fill in ${cap} bar${cap > 1 ? 's' : ''} (the most it steps; raise it with \`bars\`)`;
+    while (stepped < cap) {
+      if (player.done) {
+        why = 'the replay reached the end of the data';
+        break;
+      }
+      player.stepBar();
+      paper.sync?.();
+      stepped++;
+      if (paper.broker.fills.length > start) {
+        why = 'a fill';
+        break;
+      }
+    }
+    const fills = paper.broker.fills.slice(start).map((f) => ({ time: iso(f.time), side: f.side, qty: +num(f.qty), price: +price(f.price), by: f.reason }));
+    return { stepped, stoppedBy: why, ...(fills.length ? { fills } : {}) };
+  }
+
+  async function replay({ action, time: at, bars, until, speed }) {
+    if (until && action !== 'step') return fail("until: 'fill' goes with action 'step'");
     let player = widget.replay();
     if (speed !== undefined) {
       if (widget.setReplaySpeed) widget.setReplaySpeed(speed);
@@ -545,8 +724,13 @@ export function createActions(widget) {
         if (!player) return fail("no replay is on; start one with action 'start'");
         if (action === 'play') player.play();
         else if (action === 'pause') player.pause();
-        else if (action === 'step') for (let i = 0; i < bars; i++) player.stepBar();
-        else if (action === 'back') for (let i = 0; i < bars; i++) player.stepBarBack();
+        else if (action === 'step' && until === 'fill') {
+          const outcome = stepUntilFill(player, bars ?? 200);
+          if (outcome.isError) return outcome;
+          player = widget.replay();
+          return text({ replay: player ? { at: iso(player.time), playing: !!player.playing } : null, ...outcome, last: lastBar(), practice: account(true) });
+        } else if (action === 'step') for (let i = 0; i < (bars ?? 1); i++) player.stepBar();
+        else if (action === 'back') for (let i = 0; i < (bars ?? 1); i++) player.stepBarBack();
         else if (action === 'seek') {
           if (at === undefined) return fail("'seek' needs a time");
           player.seek(time(at));
@@ -658,7 +842,47 @@ export function createActions(widget) {
     }
   }
 
-  function practice({ action, qty, price: level }) {
+  /** A stop or target given with an order, as the broker attaches it: { percent }, { distance } or { price }. */
+  function bracket(value, key) {
+    if (value === undefined) return null;
+    const forms = ['percent', 'distance', 'price'].filter((k) => value[k] !== undefined);
+    if (forms.length !== 1) throw new Error(`${key} is one of { "percent": n }, { "distance": n } (price units) or { "price": n }`);
+    const n = value[forms[0]];
+    if (forms[0] !== 'price' && !(n > 0)) throw new Error(`${key}.${forms[0]} must be above zero`);
+    return { [forms[0]]: n };
+  }
+
+  /** The session's results so far, without ending it: the statistics, then the latest trades as CSV. */
+  function practiceReport(session, listed) {
+    const broker = session.broker;
+    const { trades, stats: s } = session.report();
+    const head = {
+      at: iso(widget.replay().time),
+      closedTrades: s.trades,
+      wins: s.wins,
+      losses: s.losses,
+      winRatePct: s.trades ? +num(s.winRate * 100, 1) : null,
+      netProfit: +num(s.netProfit, 2),
+      largestWin: Number.isFinite(s.largestWin) ? +num(s.largestWin, 2) : null,
+      largestLoss: Number.isFinite(s.largestLoss) ? +num(s.largestLoss, 2) : null,
+      feesPaid: +num(broker.costs, 2),
+      openTrades: s.open,
+      openProfit: +num(s.openPnl, 2),
+      equity: +num(broker.equity, 2),
+      note: 'netProfit is of the closed trades, after fees; openProfit is after the entry fees',
+    };
+    const lines = [JSON.stringify(head)];
+    if (listed > 0 && trades.length) {
+      lines.push(`# the latest ${Math.min(listed, trades.length)} of ${trades.length} trades`, 'n,side,entry_time,entry_price,exit_time,exit_price,qty,pnl,pnl_pct,left_by');
+      for (let k = Math.max(0, trades.length - listed); k < trades.length; k++) {
+        const tr = trades[k];
+        lines.push([k + 1, tr.side, iso(tr.entry.time), price(tr.entry.price), tr.exit ? iso(tr.exit.time) : 'open', tr.exit ? price(tr.exit.price) : '', num(tr.qty), num(tr.pnl, 2), num(tr.pnlPct, 2), tr.exitReason ?? ''].join(','));
+      }
+    }
+    return text(lines.join('\n'));
+  }
+
+  function practice({ action, qty, price: level, stop, target, trades: listed = 20 }) {
     if (!widget.replay()) return fail("no replay is on; start one with the replay tool (action 'start'), then trade on it");
     if (!widget.practice || !widget.setPractice) return fail('this chart has no trading practice');
     if (action === 'end') {
@@ -666,26 +890,239 @@ export function createActions(widget) {
       return text('practice ended; the replay is still on');
     }
     const session = widget.practice;
+    const order = action === 'buy' || action === 'sell';
+    if ((stop !== undefined || target !== undefined) && !order) return fail(`stop and target objects go with 'buy' and 'sell'; for a level on the position use action '${stop !== undefined ? 'stop' : 'target'}' with a price`);
     // Only an order starts a session: asking how things stand, or for a level, leaves the chart as it is.
     if (!session.active) {
-      if (action === 'status') return text({ at: iso(widget.replay().time), practice: 'off', note: "nothing has been traded: 'buy' or 'sell' starts a session" });
-      if (action !== 'buy' && action !== 'sell') return fail(`a ${action} belongs to a position, and no practice session is on`);
+      if (action === 'status' || action === 'report') return text({ at: iso(widget.replay().time), practice: 'off', note: "nothing has been traded: 'buy' or 'sell' starts a session" });
+      if (!order) return fail(`a ${action} belongs to a position, and no practice session is on`);
+    }
+    if (order && qty !== undefined && !(qty > 0)) return fail('the quantity must be above zero');
+    let attach = null;
+    if (order) {
+      const levels = { stop: bracket(stop, 'stop'), target: bracket(target, 'target') };
+      if (levels.stop || levels.target) {
+        // A level fixed in advance must lie on the side of the price it protects (the fill will be near the last price).
+        const last = session.active ? session.broker.last : chart.data.close[chart.data.length - 1];
+        const dir = action === 'buy' ? 1 : -1;
+        if (levels.stop?.price !== undefined && Number.isFinite(last) && !((last - levels.stop.price) * dir > 0)) return fail(`a ${action}'s stop.price must be ${dir > 0 ? 'below' : 'above'} the price (${price(last)})`);
+        if (levels.target?.price !== undefined && Number.isFinite(last) && !((levels.target.price - last) * dir > 0)) return fail(`a ${action}'s target.price must be ${dir > 0 ? 'above' : 'below'} the price (${price(last)})`);
+        attach = levels;
+      }
+    }
+    if (!session.active) {
       widget.setPractice(true);
       if (!session.active) return fail('trading practice is switched off on this chart');
     }
-    if ((action === 'buy' || action === 'sell') && qty !== undefined && !(qty > 0)) return fail('the quantity must be above zero');
-    if (action === 'buy') session.buy(qty);
-    else if (action === 'sell') session.sell(qty);
+    if (action === 'report') return practiceReport(session, listed);
+    const position = session.broker.position.side;
+    if (action === 'buy') session.buy(qty, attach);
+    else if (action === 'sell') session.sell(qty, attach);
     else if (action === 'close') {
-      if (session.broker.position.side === 'flat') return fail('there is no position to close');
+      if (position === 'flat') return fail('there is no position to close');
       session.close();
     } else if (action === 'stop' || action === 'target') {
-      if (session.broker.position.side === 'flat') return fail(`a ${action} belongs to a position, and the account is flat`);
+      if (position === 'flat') return fail(`a ${action} belongs to a position, and the account is flat`);
       if (action === 'stop') session.setStop(level ?? null);
       else session.setTarget(level ?? null);
     }
-    const note = action === 'buy' || action === 'sell' || action === 'close' ? { note: 'the order fills on the next price: step or play the replay' } : {};
-    return text({ at: iso(widget.replay().time), ...account(), ...note });
+    let note = null;
+    if (order) {
+      note = 'the order fills on the next price: step the replay (until: \'fill\' steps until it does)';
+      // The broker sets attached levels only when the order opens or reverses a position, not when it adds to one.
+      if (attach) {
+        if (position === 'flat') note += '; its stop and target are set from the fill price';
+        else if ((position === 'long') === (action === 'buy')) note += '; it adds to the position, so the stop and target given with it are not used: move the position\'s own with the stop and target actions';
+        else note += '; its stop and target are used only if it reverses the position (a fill larger than what is held)';
+      }
+    } else if (action === 'close') note = 'the position closes on the next price: step the replay';
+    return text({ at: iso(widget.replay().time), ...account(action === 'status'), ...(note ? { note } : {}) });
+  }
+
+  /* ───── Statistics over many bars ───── */
+
+  /** Each formula run over a BarData: name → its values (the last output of each formula), one per bar. */
+  function evaluate(compiled, data) {
+    const out = {};
+    for (const [name, formula] of compiled) {
+      const run = formula.bind();
+      run.update(data, 0, data.length, { zone: zone() });
+      out[name] = run.out[formula.outputs[formula.outputs.length - 1].key];
+    }
+    return out;
+  }
+
+  /** The calendar group of a time, on the chart zone's clock: [a key that sorts, a label]. */
+  function groupOf(by, t) {
+    const wall = new Date(t + offsetAt(zone(), t));
+    if (by === 'weekday') {
+      const day = (wall.getUTCDay() + 6) % 7;
+      return [day, WEEKDAYS[day]];
+    }
+    if (by === 'month') return [wall.getUTCMonth(), MONTHS[wall.getUTCMonth()]];
+    if (by === 'year') return [wall.getUTCFullYear(), String(wall.getUTCFullYear())];
+    if (by === 'hour') return [wall.getUTCHours(), `${String(wall.getUTCHours()).padStart(2, '0')}:00`];
+    return [Math.floor(wall.getTime() / 86_400_000), wall.toISOString().slice(0, 10)];
+  }
+
+  const statRow = (s) => [s.count, s.unknown, stat(s.mean), stat(s.median), stat(s.stdev)];
+
+  async function analyze({ values, from, to, last, where: condition, by, top, versus, correlate = false }) {
+    const names = Object.keys(values);
+    if (!names.length) return fail('values needs at least one formula, such as { "range": "high - low" }');
+    if (names.length > MAX_VALUES) return fail(`at most ${MAX_VALUES} values at a time, not ${names.length}`);
+    const odd = names.find((name) => !/^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(name));
+    if (odd !== undefined) return fail(`a value's name is a word of letters, digits and _ (it heads a CSV column), such as "range"; "${odd}" is not`);
+    const d = chart.data;
+    const n = d.length;
+    if (!n) return fail('no bars');
+    const compiled = [];
+    for (const name of names) {
+      try {
+        compiled.push([name, compileFormula(values[name])]);
+      } catch (e) {
+        return fail(`values.${name}: ${where(e)}`);
+      }
+    }
+    let test = null;
+    if (condition !== undefined) {
+      try {
+        test = compileFormula(condition);
+      } catch (e) {
+        return fail(`where: ${where(e)}`);
+      }
+      if (test.outputs[test.outputs.length - 1].type !== 'bool') return fail('where must be a condition that is true or false on each bar, such as close > open');
+    }
+    let other = null;
+    if (versus !== undefined) {
+      const sym = feed.symbol(versus) ?? feed.symbols.find((s) => s.id.toLowerCase() === String(versus).toLowerCase());
+      if (!sym) return fail(`no symbol ${versus}; there are ${feed.symbols.map((s) => s.id).join(', ')}`);
+      if (sym.id === state.symbol) return fail(`${sym.id} is the chart's own symbol; versus takes another one`);
+      if (!feed.timeframes(sym.id).includes(state.tf)) return fail(`${sym.id} has no ${state.tf} bars; it has ${feed.timeframes(sym.id).join(', ')}`);
+      other = sym;
+    }
+
+    let a;
+    let b;
+    if (from !== undefined || to !== undefined) {
+      a = from === undefined ? 0 : d.lowerBound(time(from));
+      b = to === undefined ? n - 1 : d.lowerBound(time(to) + 1) - 1;
+    } else {
+      b = n - 1;
+      a = last ? n - last : 0;
+    }
+    a = Math.max(0, a);
+    b = Math.min(n - 1, b);
+    if (b < a) return fail(`no bars in that range; the chart has ${iso(d.time[0])} to ${iso(d.time[n - 1])}`);
+
+    // Every formula runs over all the bars, so a window that starts before the range is filled from the bars before it.
+    const series = evaluate(compiled, d);
+    const chosen = [];
+    if (test) {
+      const run = test.bind().update(d, 0, n, { zone: zone() });
+      const mask = run.out[test.outputs[test.outputs.length - 1].key];
+      for (let i = a; i <= b; i++) if (mask[i] === 1) chosen.push(i);
+    } else for (let i = a; i <= b; i++) chosen.push(i);
+
+    const replaying = !!widget.replay?.();
+    const lines = [
+      `# ${state.symbol} ${state.tf}: ${b - a + 1} bars from ${iso(d.time[a])} to ${iso(d.time[b])}${test ? `; ${chosen.length} of them where ${condition.replace(/\s+/g, ' ')}` : ''}${replaying ? ' (a replay is on: only the bars it has shown)' : ''}`,
+      `# times in ${zoneName()}; unknown values (na, such as a window still filling) are left out and counted`,
+    ];
+    if (!chosen.length) {
+      lines.push('no bar meets the condition');
+      return text(lines.join('\n'));
+    }
+    const at = (i) => (i >= 0 ? iso(d.time[i]) : '');
+    lines.push('value,count,unknown,mean,median,stdev,min,min_time,max,max_time,sum,first,last');
+    for (const name of names) {
+      const s = describe(series[name], chosen);
+      lines.push([name, ...statRow(s), stat(s.min), at(s.minAt), stat(s.max), at(s.maxAt), stat(s.sum), stat(s.first), stat(s.last)].join(','));
+    }
+
+    if (by) {
+      const groups = new Map();
+      for (const i of chosen) {
+        const [key, label] = groupOf(by, d.time[i]);
+        let group = groups.get(key);
+        if (!group) groups.set(key, (group = { label, at: [] }));
+        group.at.push(i);
+      }
+      let keys = [...groups.keys()].sort((x, y) => x - y);
+      const room = Math.max(1, Math.floor(MAX_GROUPS / names.length));
+      lines.push(`# by ${by}: ${keys.length} group${keys.length > 1 ? 's' : ''}${keys.length > room ? `, the latest ${room} shown` : ''}`);
+      if (keys.length > room) keys = keys.slice(-room);
+      lines.push(`${by},value,count,unknown,mean,median,stdev,min,max,sum`);
+      for (const key of keys) {
+        const group = groups.get(key);
+        for (const name of names) {
+          const s = describe(series[name], group.at);
+          lines.push([group.label, name, ...statRow(s), stat(s.min), stat(s.max), stat(s.sum)].join(','));
+        }
+      }
+    }
+
+    if (top) {
+      const lead = names[0];
+      const v = series[lead];
+      const ranked = chosen.filter((i) => Number.isFinite(v[i])).sort((x, y) => v[y] - v[x] || x - y);
+      const k = Math.min(top, Math.floor(ranked.length / 2) || ranked.length);
+      lines.push(`# the ${k} bars with the largest ${lead}, then the ${k} with the smallest`, `kind,rank,time,${names.join(',')}`);
+      const row = (kind, r, i) => [kind, r, iso(d.time[i]), ...names.map((name) => stat(series[name][i]))].join(',');
+      ranked.slice(0, k).forEach((i, r) => lines.push(row('largest', r + 1, i)));
+      ranked.slice(-k).reverse().forEach((i, r) => lines.push(row('smallest', r + 1, i)));
+    }
+
+    if (correlate && names.length > 1) {
+      lines.push('# correlation (Pearson) of the values with each other, over the bars where both are known', `value,${names.join(',')}`);
+      for (const x of names) {
+        const cells = names.map((y) => {
+          if (x === y) return '1';
+          const xs = [];
+          const ys = [];
+          for (const i of chosen) {
+            const p = series[x][i];
+            const q = series[y][i];
+            if (Number.isFinite(p) && Number.isFinite(q)) {
+              xs.push(p);
+              ys.push(q);
+            }
+          }
+          const r = correlation(xs, ys);
+          return Number.isFinite(r) ? r.toFixed(3) : '';
+        });
+        lines.push(`${x},${cells.join(',')}`);
+      }
+    }
+
+    if (other) {
+      const bars = await feed.history(other.id, state.tf);
+      const there = evaluate(compiled, bars);
+      // During a replay the chart stops at its last bar: the other symbol's bars from that time on had not happened yet
+      // (or not finished), so they are not paired. The chart's own last bar is still forming, so it goes too.
+      const horizon = replaying ? d.time[n - 1] : Infinity;
+      lines.push(`# versus ${other.id}: the same formulas on its ${state.tf} bars, paired with these bars by time${replaying ? `; none from ${iso(horizon)} on, where the replay stands` : ''}`, 'value,pairs,correlation,mean_here,mean_there');
+      for (const name of names) {
+        const xs = [];
+        const ys = [];
+        for (const i of chosen) {
+          const t = d.time[i];
+          if (t >= horizon) continue;
+          const j = bars.lowerBound(t);
+          if (j >= bars.length || bars.time[j] !== t) continue;
+          const p = series[name][i];
+          const q = there[name][j];
+          if (Number.isFinite(p) && Number.isFinite(q)) {
+            xs.push(p);
+            ys.push(q);
+          }
+        }
+        const r = correlation(xs, ys);
+        const mean = (list) => (list.length ? list.reduce((acc, v) => acc + v, 0) / list.length : NaN);
+        lines.push([name, xs.length, Number.isFinite(r) ? r.toFixed(3) : '', stat(mean(xs)), stat(mean(ys))].join(','));
+      }
+    }
+    return text(lines.join('\n'));
   }
 
   const handlers = {
@@ -693,6 +1130,7 @@ export function createActions(widget) {
     get_bars: (input) => text(barsCsv(input)),
     get_indicator_values: indicatorCsv,
     get_order_flow: getOrderFlow,
+    analyze,
     capture_chart: capture,
     set_symbol: setSymbol,
     set_timeframe: setTimeframe,
@@ -701,6 +1139,7 @@ export function createActions(widget) {
     update_indicator: updateIndicator,
     remove_indicator: removeIndicator,
     add_drawing: addDrawing,
+    update_drawing: updateDrawing,
     remove_drawing: removeDrawing,
     add_price_line: addPriceLine,
     remove_price_line: removePriceLine,
@@ -797,23 +1236,49 @@ export function createActions(widget) {
     const d = chart.data;
     if (!d.length) return fail('no bars');
     const i = barAt(at);
-    let fp = flow.footprint(i, ticks ?? 1);
+    const [from, to] = flow.barTrades(i);
+    if (to <= from) return fail(`no trades in the bar at ${iso(d.time[i])}\n${coverage(flow)}`);
+    // The row size is chosen from the bar's own range up front: at one tick a wide bar has more rows than a
+    // footprint is made of (FOOTPRINT_ROWS), and would come back as nothing.
+    const tick = flow.tickSize;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let j = from; j < to; j++) {
+      const level = Math.round(flow.trades.price[j] / tick);
+      if (level < lo) lo = level;
+      if (level > hi) hi = level;
+    }
+    const rowsFor = (k) => Math.floor((hi + (k >> 1)) / k) - Math.floor((lo + (k >> 1)) / k) + 1;
+    const span = hi - lo + 1;
+    let k = ticks ?? niceTicks(Math.ceil(span / 40));
+    if (rowsFor(k) > FOOTPRINT_ROWS) {
+      let least = Math.max(1, Math.ceil(span / FOOTPRINT_ROWS));
+      while (rowsFor(least) > FOOTPRINT_ROWS) least++;
+      return fail(`the bar at ${iso(d.time[i])} spans ${span} ticks, which is ${rowsFor(k)} rows at ticks = ${k}; a footprint has at most ${FOOTPRINT_ROWS} rows: use ticks of at least ${least}, or leave ticks out`);
+    }
+    const fp = flow.footprint(i, k);
     if (!fp) return fail(`no trades in the bar at ${iso(d.time[i])}\n${coverage(flow)}`);
-    if (ticks === undefined && fp.rows > 40) fp = flow.footprint(i, niceTicks(Math.ceil(fp.rows / 40))) ?? fp;
+    k = fp.k;
     const rowAt = (r) => price(rowPrice(fp.row0 + r, fp.k, fp.tickSize));
-    const flags = findImbalances(fp.bid, fp.ask, { ratio: 3 });
+    const RATIO = 3;
+    const flags = findImbalances(fp.bid, fp.ask, { ratio: RATIO });
     const stacks = stackedImbalances(flags, 3).map((run) => `${run.side} ${rowAt(run.from)}–${rowAt(run.to)}`);
     const ends = [fp.unfinishedHigh && 'high', fp.unfinishedLow && 'low'].filter(Boolean);
+    // The ratio itself, so that it need not be worked out from the rows (the comparison is diagonal, see findImbalances).
+    const times = (a, b) => (b > 0 ? `${+(a / b).toFixed(1)}x` : 'vs 0');
     const lines = [
       coverage(flow),
-      `# footprint of the bar at ${iso(d.time[i])}: ${fp.rows} rows of ${fp.k} tick${fp.k > 1 ? 's' : ''} (${num(fp.k * fp.tickSize)} each)`,
+      `# footprint of the bar at ${iso(d.time[i])}: ${fp.rows} rows of ${k} tick${k > 1 ? 's' : ''} (${num(k * fp.tickSize)} each)`,
       `# buy ${num(fp.buy)}, sell ${num(fp.sell)}, delta ${num(fp.delta)}, volume ${num(fp.volume)}, VWAP ${price(fp.vwap)}, trades ${fp.trades}, point of control ${rowAt(fp.poc)}`,
       `# stacked imbalances: ${stacks.length ? stacks.join('; ') : 'none'}${ends.length ? `; unfinished auction at the ${ends.join(' and the ')}` : ''}`,
+      `# imbalance (diagonal, flagged at ${RATIO}x or more): buy = ask of the row / bid of the row below; sell = bid of the row / ask of the row above`,
       'price,bid,ask,delta,imbalance',
     ];
     for (let r = fp.rows - 1; r >= 0; r--) {
-      const mark = [flags[r] & BUY_IMBALANCE && 'buy', flags[r] & SELL_IMBALANCE && 'sell'].filter(Boolean).join('+');
-      lines.push(`${rowAt(r)},${num(fp.bid[r])},${num(fp.ask[r])},${num(fp.ask[r] - fp.bid[r])},${mark}`);
+      const marks = [];
+      if (flags[r] & BUY_IMBALANCE) marks.push(`buy ${times(fp.ask[r], fp.bid[r - 1])}`);
+      if (flags[r] & SELL_IMBALANCE) marks.push(`sell ${times(fp.bid[r], fp.ask[r + 1])}`);
+      lines.push(`${rowAt(r)},${num(fp.bid[r])},${num(fp.ask[r])},${num(fp.ask[r] - fp.bid[r])},${marks.join(' + ')}`);
     }
     return text(lines.join('\n'));
   }

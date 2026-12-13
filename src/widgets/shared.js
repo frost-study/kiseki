@@ -154,6 +154,40 @@ export function defineElement(tag, attributes, create) {
 }
 
 /** 'a, b ,c' → ['a', 'b', 'c'] */
+/**
+ * The settings of a chart type (the `static settings` of its class) out of anything: saved state, a host's options,
+ * what Claude sent. Only settings the type has, each of the kind it is declared as and within its limits; the rest is
+ * left out (and, with `problems`, named).
+ * @param {{ settings?: Record<string, { type: string, min?: number, max?: number, options?: [string, string][] }> }} Type
+ * @param {unknown} values
+ * @param {string[]} [problems] filled with what was wrong, one sentence a value
+ * @returns {Record<string, unknown>}
+ */
+export function typeSettings(Type, values, problems = []) {
+  const out = {};
+  const specs = Type?.settings ?? {};
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return out;
+  for (const [key, value] of Object.entries(values)) {
+    const spec = Object.hasOwn(specs, key) ? specs[key] : null;
+    if (!spec) {
+      problems.push(`there is no setting ${key}; there are ${Object.keys(specs).join(', ') || 'none'}`);
+    } else if (spec.type === 'bool') {
+      if (typeof value === 'boolean') out[key] = value;
+      else problems.push(`${key} must be true or false`);
+    } else if (spec.type === 'int' || spec.type === 'float') {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+      if (!Number.isFinite(n) || n < (spec.min ?? -Infinity) || n > (spec.max ?? Infinity) || (spec.type === 'int' && !Number.isInteger(n))) {
+        problems.push(`${key} must be ${spec.type === 'int' ? 'a whole number' : 'a number'}${spec.min !== undefined ? ` from ${spec.min}` : ''}${spec.max !== undefined ? ` up to ${spec.max}` : ''}`);
+      } else out[key] = n;
+    } else if (spec.type === 'select') {
+      const choice = spec.options.find(([id]) => id === String(value));
+      if (choice) out[key] = choice[0];
+      else problems.push(`${key} must be one of ${spec.options.map(([id]) => id).join(', ')}`);
+    }
+  }
+  return out;
+}
+
 export const list = (value) => (Array.isArray(value) ? value : String(value ?? '').split(',').map((s) => s.trim()).filter(Boolean));
 
 /** Truthiness of an attribute value (anything but 'false' / '0' / 'off' is true). */

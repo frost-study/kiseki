@@ -71,6 +71,15 @@ export class Interaction {
 
   #lineHover = null;
 
+  /** Something an item of the pane lets be dragged there (see Chart.handleAt), unless a drawing or a drawing tool has the pointer. */
+  #handleAt(z, x, y) {
+    const d = this.chart.drawings;
+    if (z.zone !== 'plot' || d.tool || d.hover || d.busy) return null;
+    return this.chart.handleAt?.(z.pane, x, y - z.pane.rect.y) ?? null;
+  }
+
+  #handleHover = null;
+
   /** Which region a coordinate falls in. */
   #zone(x, y) {
     const chart = this.chart;
@@ -78,7 +87,7 @@ export class Interaction {
     if (y >= chart.height - chart.timeAxisHeight) return { zone: x < plotW ? 'time' : 'corner' };
     const panes = chart.panes;
     for (let i = 1; i < panes.length; i++) {
-      if (Math.abs(y - panes[i].rect.y) <= 3) return { zone: 'sep', index: i };
+      if (Math.abs(y - panes[i].rect.y) <= 4) return { zone: 'sep', index: i };
     }
     const pane = panes.find((p) => y >= p.rect.y && y <= p.rect.y + p.rect.h) ?? panes[panes.length - 1];
     return { zone: x >= plotW ? 'axis' : 'plot', pane };
@@ -93,6 +102,7 @@ export class Interaction {
     else if (z.zone === 'corner') c = 'default';
     else if (!d.tool && d.hover) c = 'pointer';
     else if (this.#lineHover) c = 'ns-resize';
+    else if (this.#handleHover) c = this.#handleHover.cursor ?? 'ew-resize';
     else if (!d.tool && (this.chart.trades.hover || this.chart.markers.hover)) c = 'pointer';
     this.chart.root.style.cursor = c;
   }
@@ -132,7 +142,13 @@ export class Interaction {
     const z = this.#zone(x, y);
     const main = chart.panes[0];
     const line = z.zone === 'plot' || z.zone === 'axis' ? this.#lineAt(z, y) : null;
-    if (line) {
+    const handle = line ? null : this.#handleAt(z, x, y);
+    if (handle) {
+      this.#mode = 'handle';
+      this.#state = { handle, pane: z.pane };
+      chart.clearCrosshair();
+      chart.root.style.cursor = handle.cursor ?? 'ew-resize';
+    } else if (line) {
       // A draggable price line (a stop, a target): the scale holds still while it moves.
       this.#mode = 'line';
       this.#state = { line, from: line.price, auto: main.scale.auto };
@@ -224,14 +240,19 @@ export class Interaction {
         chart.resizePanes(s.index, y - s.y);
         s.y = y;
         return;
+      case 'handle':
+        s.handle.move(x, y - s.pane.rect.y);
+        return;
       default: {
         if (e.target.closest('.kc-actions, .kc-live')) return;
         const z = this.#zone(x, y);
         this.#lineHover = null;
+        this.#handleHover = null;
         if (z.zone === 'plot') {
           const d = chart.drawings;
           if (z.pane === main || d.busy) d.move(x, y - main.rect.y);
           this.#lineHover = this.#lineAt(z, y);
+          if (!this.#lineHover) this.#handleHover = this.#handleAt(z, x, y);
           // Drawings come first: a marker under a drawing or a drawing tool is not hovered.
           if (z.pane === main && !d.tool && !d.hover && !d.busy) {
             chart.trades.pointer(x, y - main.rect.y);
@@ -361,6 +382,10 @@ export class Interaction {
       chart.invalidate();
     } else if (z.zone === 'time') {
       chart.animateView({ barSpacing: 8, rightIndex: chart.timeScale.realtimeIndex });
+    } else if (z.zone === 'sep') {
+      chart.resetPanes();
+    } else {
+      this.#handleAt(z, x, y)?.reset?.();
     }
   }
 

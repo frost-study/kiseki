@@ -84,6 +84,21 @@ export class DrawingManager {
     this.#changed();
   }
 
+  /**
+   * Move or recolor a drawing from code: one step of undo, like a drag by hand.
+   * @param {object} item one of `items`
+   * @param {{ points?: {t:number, p:number}[], color?: string|number|null }} change points: as many as the drawing has
+   * @returns {boolean} false when the item is not here or the points do not fit it (nothing changes then)
+   */
+  update(item, { points, color } = {}) {
+    if (!this.items.includes(item)) return false;
+    if (points !== undefined && (!Array.isArray(points) || points.length !== item.points.length || !points.every((p) => Number.isFinite(p?.t) && Number.isFinite(p?.p)))) return false;
+    if (points) item.points = points.map((p) => ({ t: p.t, p: p.p }));
+    if (color !== undefined) item.color = color;
+    this.#changed();
+    return true;
+  }
+
   /** Every change a user makes ends here; the state before it becomes one step of undo. */
   #changed(record = true) {
     if (record) {

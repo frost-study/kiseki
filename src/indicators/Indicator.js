@@ -50,6 +50,8 @@ const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
  *   legend(ctx, i, theme, self) { return [{ k, v, color }] },   // build the legend yourself
  *   caption(inputs) { return 'text' },                          // the instance's name in the legend, instead of name + numbers
  *   hidden: true,                  // not offered in the list of indicators (the host adds it itself)
+ *   handleAt({ x, y, width, height }, self) { return { cursor, move(x, y), reset() } | null },
+ *                                  // something of it that can be dragged at a point of its pane (the edge of a profile)
  *   transient: true,               // not part of chart.serialize()
  *   editOnAdd: true,               // a host UI opens the settings right after adding it (it is nothing until configured)
  *   specialize(inputs) { return def },   // a definition whose plots depend on its inputs (a formula): the chart asks for the
@@ -405,6 +407,11 @@ export class Indicator {
 
   setStyle(key, style) {
     this.styles[key] = { ...this.styles[key], ...style };
+  }
+
+  /** What of this indicator can be dragged at a point of its pane (see Chart.handleAt): its definition's answer. */
+  handleAt(x, y, size) {
+    return this.def.handleAt?.({ x, y, ...size }, this) ?? null;
   }
 
   serialize() {

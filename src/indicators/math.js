@@ -84,27 +84,58 @@ export function stdev(src, len, out, from, n) {
 
 /** Highest value over the last `len` bars. */
 export function highest(src, len, out, from, n) {
-  for (let i = from; i < n; i++) {
-    if (i < len - 1) {
-      out[i] = NaN;
-      continue;
-    }
-    let m = -Infinity;
-    for (let j = i - len + 1; j <= i; j++) if (src[j] > m) m = src[j];
-    out[i] = m;
-  }
+  extreme(src, len, out, from, n, 1);
 }
 
 /** Lowest value over the last `len` bars. */
 export function lowest(src, len, out, from, n) {
-  for (let i = from; i < n; i++) {
-    if (i < len - 1) {
-      out[i] = NaN;
-      continue;
+  extreme(src, len, out, from, n, -1);
+}
+
+/**
+ * The largest (sign 1) or smallest (sign −1) value of each window of `len` rows; unknown values are passed over,
+ * and a window with none gives ∓Infinity. A few rows, or a short window, are scanned row by row. Many rows of a
+ * long window keep the candidates in a queue instead (indices whose values only fall, or only rise, towards the
+ * newest), so each row is put in and taken out once: the cost no longer grows with the window. Both ways pick
+ * the same value, so recomputing the last row gives what recomputing everything gave.
+ */
+function extreme(src, len, out, from, n, sign) {
+  const start = Math.max(from, len - 1);
+  for (let i = from; i < start && i < n; i++) out[i] = NaN;
+  if (start >= n) return;
+  if (len < 16 || n - start < 8) {
+    for (let i = start; i < n; i++) {
+      let m = -sign * Infinity;
+      if (sign > 0) {
+        for (let j = i - len + 1; j <= i; j++) if (src[j] > m) m = src[j];
+      } else {
+        for (let j = i - len + 1; j <= i; j++) if (src[j] < m) m = src[j];
+      }
+      out[i] = m;
     }
-    let m = Infinity;
-    for (let j = i - len + 1; j <= i; j++) if (src[j] < m) m = src[j];
-    out[i] = m;
+    return;
+  }
+  // A ring of at most `len` indices, oldest at `head`.
+  const ring = new Int32Array(len);
+  let head = 0;
+  let size = 0;
+  for (let j = start - len + 1; j < n; j++) {
+    if (size && ring[head] <= j - len) {
+      head = head + 1 === len ? 0 : head + 1;
+      size--;
+    }
+    const x = src[j];
+    if (x === x) {
+      // A candidate that the new value beats or ties can never be picked again: the new one outlives it.
+      while (size) {
+        const last = src[ring[(head + size - 1) % len]];
+        if (sign > 0 ? last > x : last < x) break;
+        size--;
+      }
+      ring[(head + size) % len] = j;
+      size++;
+    }
+    if (j >= start) out[j] = size ? src[ring[head]] : -sign * Infinity;
   }
 }
 

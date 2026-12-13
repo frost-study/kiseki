@@ -37,8 +37,8 @@ import * as ui from './dom.js';
 import { formulaField } from './formula-field.js';
 import { createPaperTrading } from './paper.js';
 import { money } from './report.js';
-import { ICON, h, menuItem, svg } from './dom.js';
-import { flag, getFeed, list, mountWidget, onLocaleChange, setWidgetLocale } from './shared.js';
+import { ICON, dragEdge, h, menuItem, svg } from './dom.js';
+import { flag, getFeed, list, mountWidget, onLocaleChange, setWidgetLocale, typeSettings } from './shared.js';
 import { createTester } from './tester.js';
 
 const DAY = 86_400_000;
@@ -69,6 +69,8 @@ export function createChartWidget(container, options = {}) {
     speed: 20,
     sampleTrades: false,
     practice: false,
+    testerHeight: null,
+    typeOptions: {},
     compare: [],
     layout: null,
     drawings: {},
@@ -212,6 +214,7 @@ export function createChartWidget(container, options = {}) {
     if (token !== loadToken) return;
     // Raw ticks have no OHLC, so show them with a line-style type.
     chart.setType(isRawTicks() ? state.tickType : state.type);
+    applyTypeOptions();
     chart.setSymbol({ name: sym.id, description: t(sym.description), precision: sym.precision }, tf.label);
     syncOrderFlow();
     if (player) {
@@ -264,11 +267,65 @@ export function createChartWidget(container, options = {}) {
     load({ keepView: true });
   }
 
+  /* ───────────── Settings of the chart type ───────────── */
+
+  // What a chart type can be set to is declared by its class (`static settings`), and kept per type: a footprint's
+  // unit is still there after an hour of candles.
+  function applyTypeOptions() {
+    const Type = seriesTypes.get(chart.type);
+    if (Type.settings) chart.setSeriesOptions({ ...Object.fromEntries(Object.keys(Type.settings).map((key) => [key, Type.defaults[key]])), ...typeSettings(Type, state.typeOptions?.[Type.id]) });
+  }
+
+  /** Change settings of a chart type (the one shown, unless another is named); null puts its defaults back. */
+  function setTypeOptions(values, id = chart.type) {
+    if (!seriesTypes.has(id)) return;
+    const Type = seriesTypes.get(id);
+    const kept = state.typeOptions && typeof state.typeOptions === 'object' && !Array.isArray(state.typeOptions) ? { ...state.typeOptions } : {};
+    if (values === null) delete kept[id];
+    else kept[id] = { ...typeSettings(Type, kept[id]), ...typeSettings(Type, values) };
+    state.typeOptions = kept;
+    if (id === chart.type) applyTypeOptions();
+    save();
+  }
+
+  function typeSettingsDialog() {
+    const Type = seriesTypes.get(chart.type);
+    const params = h('div', { class: 'form' });
+    const build = () => {
+      params.replaceChildren();
+      for (const [key, spec] of Object.entries(Type.settings)) {
+        const value = chart.main.options[key];
+        let control;
+        if (spec.type === 'int' || spec.type === 'float') {
+          control = h('input', { type: 'number', min: spec.min, max: spec.max, step: spec.step ?? (spec.type === 'int' ? 1 : 'any'), value });
+          control.addEventListener('input', () => {
+            const picked = typeSettings(Type, { [key]: control.value });
+            if (key in picked) setTypeOptions(picked);
+          });
+        } else if (spec.type === 'bool') {
+          control = h('input', { type: 'checkbox', checked: value });
+          control.addEventListener('change', () => setTypeOptions({ [key]: control.checked }));
+        } else {
+          control = h('select', null, spec.options.map(([id, label]) => h('option', { value: id, selected: String(value) === id }, t(label))));
+          control.addEventListener('change', () => setTypeOptions({ [key]: control.value }));
+        }
+        control.id = `type-${key}`;
+        params.append(h('label', { for: control.id }, t(spec.label)), h('div', { class: 'field' }, control));
+      }
+    };
+    build();
+    const dlg = openDialog(t('{name} settings', { name: t(Type.label) }), {
+      body: h('div', { class: 'body' }, params),
+      footer: [h('button', { class: 'btn outline', onclick: () => (setTypeOptions(null), build()) }, t('Reset')), h('button', { class: 'btn primary', onclick: () => dlg.close() }, t('Close'))],
+    });
+  }
+
   function setType(id) {
     if (isRawTicks()) state.tickType = id;
     else state.type = id;
     const before = chart.type;
     chart.setType(id);
+    applyTypeOptions();
     syncOrderFlow();
     // A footprint prints numbers inside each bar, so it needs wide bars: zoom in on the latest ones when they are narrower.
     if (id === 'footprint' && before !== id && chart.timeScale.barSpacing < 60 && chart.data.length) {
@@ -730,6 +787,8 @@ export function createChartWidget(container, options = {}) {
     for (const Type of seriesTypes.list()) {
       menu.append(menuItem({ label: t(Type.label), icon: Type.icon, on: Type.id === chart.type, onclick: () => (close(), setType(Type.id)) }));
     }
+    const shown = seriesTypes.get(chart.type);
+    if (shown.settings) menu.append(h('hr'), menuItem({ label: t('{name} settings…', { name: t(shown.label) }), icon: ICON.sliders, onclick: () => (close(), typeSettingsDialog()) }));
   }
 
   const ranges = () => [[t('Last day'), DAY], [t('Last 5 days'), 5 * DAY], [t('Last month'), 30 * DAY], [t('Last 3 months'), 91 * DAY], [t('Last year'), 365 * DAY]];
@@ -771,6 +830,8 @@ export function createChartWidget(container, options = {}) {
     state.lang = lang;
     root.lang = lang;
     strip.setAttribute('aria-label', t('View controls'));
+    testerGrip.title = t('Drag to resize the strategy tester');
+    testerGrip.setAttribute('aria-label', testerGrip.title);
     stage.dataset.drop = t('Drop a CSV here to import it');
     chart.refreshLocale();
     renderTop();
@@ -1059,7 +1120,9 @@ export function createChartWidget(container, options = {}) {
       [[t('Wheel'), t('Pinch')], t('Zoom around the cursor')],
       [[t('Drag the price axis')], t('Rescale prices (double-click to return to auto)')],
       [[t('Drag the time axis')], t('Rescale time (double-click to reset)')],
-      [[t('Drag a pane border')], t('Resize panes')],
+      [[t('Drag a pane border')], t('Resize panes (double-click to make them even again)')],
+      [[t('Drag a panel edge')], t('Resize the strategy tester, the Claude panel, a volume profile or the order book (double-click to reset)')],
+      [[t('Drag a dialog title')], t('Move the dialog aside and watch the chart change (double-click to put it back)')],
       [['←', '→'], t('Pan (hold Shift for bigger steps)')],
       [['↑', '↓'], t('Zoom in / out')],
       [['Home', 'End'], t('Oldest / latest bar')],
@@ -1127,6 +1190,27 @@ export function createChartWidget(container, options = {}) {
     save,
     onToggle: () => renderTop(),
   });
+  // The tester's top edge is dragged to give it more or less of the height; the chart has the rest.
+  const sizeTester = (px) => {
+    const shared = stage.clientHeight + testerPanel.offsetHeight;
+    state.testerHeight = Math.round(Math.max(96, Math.min(shared - 140, px)));
+    testerPanel.style.height = `${state.testerHeight}px`;
+  };
+  if (Number.isFinite(state.testerHeight) && state.testerHeight >= 96) testerPanel.style.height = `${Math.round(state.testerHeight)}px`;
+  else state.testerHeight = null;
+  const testerGrip = dragEdge({
+    edge: 'top',
+    label: t('Drag to resize the strategy tester'),
+    get: () => testerPanel.offsetHeight,
+    set: sizeTester,
+    done: save,
+    reset: () => {
+      state.testerHeight = null;
+      testerPanel.style.height = '';
+    },
+  });
+  testerPanel.append(testerGrip);
+
   const paper = createPaperTrading({
     chart,
     bar: practiceBar,
@@ -1161,6 +1245,9 @@ export function createChartWidget(container, options = {}) {
     save();
   });
   chart.on('indicator:settings', indicatorSettings);
+  // Heights of the panes and what was dragged on the chart itself (the width of a heatmap's book) are kept like any setting.
+  chart.on('panes', save);
+  chart.on('series:options', (values) => setTypeOptions(values));
   chart.on('frame', () => {
     const now = performance.now();
     if (now - lastStatus < 250) return;
@@ -1181,6 +1268,8 @@ export function createChartWidget(container, options = {}) {
     setSymbol,
     setTimeframe,
     setType,
+    /** Settings of a chart type that has some (a footprint's `unit`, `mode`, …): of the one shown, or of the type named. Null puts the defaults back. */
+    setTypeOptions,
     setTheme,
     setLanguage,
     setLive,

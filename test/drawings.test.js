@@ -63,3 +63,20 @@ test('drawings: undo does not share points with the live drawings', () => {
   d.redo();
   assert.deepEqual(prices(d), [10], 'the redone state is the one that was recorded, not the mutated object');
 });
+
+test('drawings: update moves and recolors a drawing from code, as one step of undo', () => {
+  const { d } = manager();
+  d.restore([line(1, 10), { tool: 'trend', points: [{ t: 1, p: 10 }, { t: 2, p: 20 }], color: null }]);
+  const trend = d.items[1];
+  assert.equal(d.update(trend, { points: [{ t: 3, p: 30 }, { t: 4, p: 40 }], color: '#0a0' }), true);
+  assert.deepEqual(trend.points, [{ t: 3, p: 30 }, { t: 4, p: 40 }]);
+  assert.equal(trend.color, '#0a0');
+  assert.equal(d.update(trend, { points: [{ t: 5, p: 50 }] }), false, 'a trend line has two points');
+  assert.equal(d.update(trend, { points: [{ t: 5, p: NaN }, { t: 6, p: 60 }] }), false);
+  assert.equal(d.update({ tool: 'hline', points: [] }, { color: '#000' }), false, 'not one of its drawings');
+  assert.deepEqual(trend.points, [{ t: 3, p: 30 }, { t: 4, p: 40 }], 'a refused update changes nothing');
+  d.undo();
+  assert.deepEqual(d.items[1].points, [{ t: 1, p: 10 }, { t: 2, p: 20 }], 'points and color came back in one step');
+  assert.equal(d.items[1].color, null);
+  assert.equal(d.canUndo, false);
+});

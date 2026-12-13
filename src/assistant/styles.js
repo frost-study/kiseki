@@ -4,7 +4,10 @@
  */
 export const panelCss = `
 :host { display: block; height: 100%; }
-.kw-assistant { display: flex; flex-direction: column; height: 100%; border-left: 1px solid var(--kc-border); min-width: 0; }
+.kw-assistant { position: relative; display: flex; flex-direction: column; height: 100%; border-left: 1px solid var(--kc-border); min-width: 0; }
+/* The edge towards the chart is dragged to resize the panel: it lies inside the panel, which is all the page lets it have. */
+.kw-assistant > .grip.left { left: -1px; width: 7px; }
+.kw-assistant > .grip.left::after { left: 0; }
 
 /* Folded: a rail with one button. */
 .kw-assistant.folded { width: 40px; align-items: center; padding-top: 10px; gap: 6px; }
@@ -70,6 +73,8 @@ export const panelCss = `
 .chip {
   border: 1px solid var(--kc-border); border-radius: 2px; background: none; cursor: pointer;
   padding: 5px 10px; font-size: 12.5px; text-align: left; color: var(--kc-text);
+  /* A long suggestion wraps inside its border instead of spilling out of it. */
+  max-width: 100%; height: auto; line-height: 1.35; white-space: normal;
 }
 .chip:hover { border-color: var(--kc-text); }
 .setup { font-size: 12.5px; color: var(--kc-muted); }

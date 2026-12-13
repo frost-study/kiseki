@@ -387,6 +387,11 @@ export class Series {
   static orderflow?: boolean;
   /** The widest bars may be, in CSS px (80 when not set). */
   static maxSpacing?: number;
+  /**
+   * What a user may set on this type, by option name. The chart widget lists them in a "<Type> settings…" dialog
+   * of the chart-type menu and keeps them per type.
+   */
+  static settings?: Record<string, SeriesSetting>;
   constructor(options?: Record<string, any>);
   options: Record<string, any>;
   data: BarData;
@@ -397,6 +402,24 @@ export class Series {
   update(from: number): void;
   range(a: number, b: number): { min: number; max: number };
   format(value: number): string;
+  /**
+   * Something of this series that can be dragged at a point of its pane (the edge of a heatmap's book), in the
+   * pane's CSS px: null when there is nothing. A double click calls `reset`.
+   */
+  handleAt?(x: number, y: number, size: { width: number; height: number }): DragHandle | null;
+}
+
+/** One setting of a chart type (`static settings`). */
+export type SeriesSetting =
+  | { type: 'select'; label: string; options: [id: string, label: string][] }
+  | { type: 'int' | 'float'; label: string; min?: number; max?: number; step?: number }
+  | { type: 'bool'; label: string };
+
+/** What can be dragged at a point (see `Series.handleAt`, `IndicatorDefinition.handleAt` and `Chart.handleAt`). */
+export interface DragHandle {
+  cursor?: string;
+  move(x: number, y: number): void;
+  reset?(): void;
 }
 
 /* ───────────── Indicators ───────────── */
@@ -503,6 +526,11 @@ export interface IndicatorDefinition {
   caption?(inputs: Record<string, any>): string;
   /** Not offered in the list of indicators (the host adds it itself). */
   hidden?: boolean;
+  /**
+   * Something of the indicator that can be dragged at a point of its pane (the edge of a volume profile), in the
+   * pane's CSS px. Return null when there is nothing there.
+   */
+  handleAt?(at: { x: number; y: number; width: number; height: number }, self: Indicator): DragHandle | null;
   /** Not part of chart.serialize(). */
   transient?: boolean;
   /** A host opens the settings right after adding it (there is something to type first). */
@@ -597,6 +625,8 @@ export interface DrawingManager {
   add(drawing: { tool: string; points: DrawingPoint[]; color?: string | null }): Drawing | null;
   clear(): void;
   setColor(item: Drawing, color: string): void;
+  /** Move or recolor a drawing from code (one step of undo). False when the item is not here or the points do not fit it. */
+  update(item: Drawing, change: { points?: DrawingPoint[]; color?: string | number | null }): boolean;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   /** Take back the last change to the drawings (up to 100 steps). */
@@ -952,6 +982,8 @@ export interface IndicatorState {
   inputs: Record<string, any>;
   styles?: Record<string, PlotStyle>;
   visible?: boolean;
+  /** Only with a pane of its own: the pane's height as a share of the main pane's. */
+  height?: number;
 }
 
 export interface ChartEvents {
@@ -965,6 +997,10 @@ export interface ChartEvents {
   drawings: any;
   'drawing:select': any;
   'indicator:settings': Indicator;
+  /** The heights of the panes changed (dragged, or reset). */
+  panes: any;
+  /** Options of the series changed by dragging on the chart (the liquidity heatmap's `profileWidth`). */
+  'series:options': Record<string, any>;
   theme: any;
   frame: any;
   trades: any;
@@ -1024,6 +1060,10 @@ export class Chart extends EventEmitter {
   readonly type: string;
   setType(type: string): void;
   setSeriesOptions(options: Record<string, any>): void;
+  /** Every pane back to its default height. A double click on a pane border does the same. */
+  resetPanes(): void;
+  /** What can be dragged at a point of a pane besides the chart (see `DragHandle`); coordinates are the pane's. */
+  handleAt(pane: any, x: number, y: number): DragHandle | null;
 
   addIndicator(id: string, inputs?: Record<string, any>, styles?: Record<string, PlotStyle> | null): Indicator;
   removeIndicator(indicator: Indicator): void;
@@ -1238,8 +1278,8 @@ export interface BrokerOptions {
   allowShort?: boolean;
 }
 
-/** A distance from the entry's fill price: in price units, or in percent of that price. */
-export type AttachedLevel = { distance: number } | { percent: number };
+/** A distance from the entry's fill price (in price units, or in percent of that price), or a price itself. */
+export type AttachedLevel = { distance: number } | { percent: number } | { price: number };
 
 export interface OrderInput {
   side: 'buy' | 'sell';
@@ -1565,8 +1605,9 @@ export class Practice {
   /** Carry on with another replay of the same market (the timeframe changed). */
   attach(replay: Replay): void;
   submit(order: OrderInput): void;
-  buy(qty: number): void;
-  sell(qty: number): void;
+  /** `attach`: a stop and a target set from the fill price when the order opens a position. */
+  buy(qty: number, attach?: OrderInput['attach']): void;
+  sell(qty: number, attach?: OrderInput['attach']): void;
   close(): boolean;
   setStop(price: number | null): void;
   setTarget(price: number | null): void;

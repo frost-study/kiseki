@@ -8,7 +8,7 @@
  * Messages go to the local bridge (tools/claude-bridge.mjs) with a snapshot of the chart; Claude's tool calls come back
  * and run here, on the widget, through its public API (actions.js).
  */
-import { ICON, h, menuItem, openMenu, svg } from '../widgets/dom.js';
+import { ICON, dragEdge, h, menuItem, openMenu, svg } from '../widgets/dom.js';
 import { mountWidget, onLocaleChange } from '../widgets/shared.js';
 import { createActions } from './actions.js';
 import { createBridgeClient } from './client.js';
@@ -17,6 +17,10 @@ import { panelCss } from './styles.js';
 
 const OPEN_WIDTH = 380;
 const FOLDED_WIDTH = 40;
+/** The open panel's width can be dragged between these, as long as the chart keeps MIN_CHART. */
+const MIN_WIDTH = 300;
+const MAX_WIDTH = 960;
+const MIN_CHART = 360;
 
 const PATH = {
   spark: 'M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9',
@@ -44,6 +48,7 @@ const WORDS = {
     efforts: { low: '浅い（速い）', medium: 'ふつう', high: '深い' },
     newChat: '新しい会話',
     fold: 'たたむ',
+    resize: 'ドラッグして Claude パネルの幅を変える',
     open: 'Claude に指示する',
     placeholder: 'チャートへの指示… （Enter で送信、Shift+Enter で改行）',
     send: '送信',
@@ -74,6 +79,7 @@ const WORDS = {
     efforts: { low: 'Low (fast)', medium: 'Medium', high: 'High' },
     newChat: 'New conversation',
     fold: 'Fold',
+    resize: 'Drag to resize the Claude panel',
     open: 'Ask Claude',
     placeholder: 'Tell Claude what to do with the chart… (Enter sends, Shift+Enter for a new line)',
     send: 'Send',
@@ -109,14 +115,22 @@ export function describeTool(name, input = {}, lang = 'ja') {
       const what = { bars: ja ? '足ごとの売買' : 'buying and selling per bar', footprint: ja ? 'フットプリント' : 'the footprint', book: ja ? '板' : 'the book' }[input.view] ?? '';
       return ja ? `オーダーフローを読む（${what}）` : `Reading order flow (${what})`;
     }
+    case 'analyze': {
+      const count = Object.keys(input.values ?? {}).length;
+      const by = { weekday: ja ? '曜日別' : 'by weekday', month: ja ? '月別' : 'by month', year: ja ? '年別' : 'by year', hour: ja ? '時間帯別' : 'by hour', day: ja ? '日別' : 'by day' }[input.by];
+      const parts = [count ? (ja ? `${count} 項目` : `${count} value${count > 1 ? 's' : ''}`) : '', by ?? '', input.versus ? (ja ? `${input.versus} と比較` : `vs ${input.versus}`) : ''].filter(Boolean).join(', ');
+      return ja ? `統計を計算${parts ? `（${parts}）` : ''}` : `Computing statistics${parts ? ` (${parts})` : ''}`;
+    }
     case 'capture_chart':
       return ja ? 'チャートを見る' : 'Looking at the chart';
     case 'set_symbol':
       return ja ? `銘柄を ${input.symbol ?? ''} に` : `Symbol → ${input.symbol ?? ''}`;
     case 'set_timeframe':
       return ja ? `時間足を ${input.timeframe ?? ''} に` : `Timeframe → ${input.timeframe ?? ''}`;
-    case 'set_chart_type':
-      return ja ? `表示を ${input.type ?? ''} に` : `Chart type → ${input.type ?? ''}`;
+    case 'set_chart_type': {
+      const args = input.options ? list(input.options) : input.options === null ? (ja ? '設定を既定に' : 'default settings') : '';
+      return ja ? `表示を ${input.type ?? ''} に${args ? `（${args}）` : ''}` : `Chart type → ${input.type ?? ''}${args ? ` (${args})` : ''}`;
+    }
     case 'add_indicator': {
       const args = list(input.inputs);
       return ja ? `${String(input.id ?? '').toUpperCase()} を追加${args ? `（${args}）` : ''}` : `Adding ${String(input.id ?? '').toUpperCase()}${args ? ` (${args})` : ''}`;
@@ -127,6 +141,8 @@ export function describeTool(name, input = {}, lang = 'ja') {
       return input.ref === 'all' ? (ja ? 'インジケーターを全部外す' : 'Removing all indicators') : ja ? `${input.ref ?? ''} を外す` : `Removing ${input.ref ?? ''}`;
     case 'add_drawing':
       return ja ? `${input.tool ?? ''} を描く` : `Drawing ${input.tool ?? ''}`;
+    case 'update_drawing':
+      return ja ? `${input.ref ?? '描画'} を${input.points ? '動かす' : '変更'}` : `${input.points ? 'Moving' : 'Changing'} ${input.ref ?? 'a drawing'}`;
     case 'remove_drawing':
       return input.ref === 'all' ? (ja ? '描画を全部消す' : 'Clearing drawings') : ja ? `${input.ref ?? ''} を消す` : `Removing ${input.ref ?? ''}`;
     case 'add_price_line':
@@ -143,6 +159,7 @@ export function describeTool(name, input = {}, lang = 'ja') {
       return input.on === false ? (ja ? `${input.symbol} の比較をやめる` : `Uncomparing ${input.symbol}`) : ja ? `${input.symbol} と比較` : `Comparing with ${input.symbol}`;
     case 'replay': {
       const action = { start: ja ? '開始' : 'start', play: ja ? '再生' : 'play', pause: ja ? '一時停止' : 'pause', step: ja ? '進める' : 'step', back: ja ? '戻す' : 'back', seek: ja ? '移動' : 'seek', stop: ja ? '終了' : 'stop' }[input.action] ?? input.action;
+      if (input.until === 'fill') return ja ? 'リプレイ: 約定まで進める' : 'Replay: step until a fill';
       return ja ? `リプレイ: ${action}${input.bars > 1 ? ` ${input.bars} 本` : ''}` : `Replay: ${action}${input.bars > 1 ? ` ${input.bars} bars` : ''}`;
     }
     case 'backtest': {
@@ -151,9 +168,10 @@ export function describeTool(name, input = {}, lang = 'ja') {
       return ja ? `バックテスト${what ? `（${what}）` : ''}` : `Backtesting${what ? ` (${what})` : ''}`;
     }
     case 'practice': {
-      const action = { buy: ja ? '買い' : 'buy', sell: ja ? '売り' : 'sell', close: ja ? '決済' : 'close', stop: ja ? '損切りを置く' : 'stop', target: ja ? '利確を置く' : 'target', status: ja ? '口座を確認' : 'status', end: ja ? '終了' : 'end' }[input.action] ?? input.action ?? '';
+      const action = { buy: ja ? '買い' : 'buy', sell: ja ? '売り' : 'sell', close: ja ? '決済' : 'close', stop: ja ? '損切りを置く' : 'stop', target: ja ? '利確を置く' : 'target', status: ja ? '口座を確認' : 'status', report: ja ? '成績を確認' : 'report', end: ja ? '終了' : 'end' }[input.action] ?? input.action ?? '';
       const amount = input.qty ? ` ${input.qty}` : input.price ? ` ${input.price}` : '';
-      return ja ? `売買の練習: ${action}${amount}` : `Practice: ${action}${amount}`;
+      const bracket = input.stop || input.target ? (ja ? '（損切り・利確つき）' : ' with a stop and target') : '';
+      return ja ? `売買の練習: ${action}${amount}${bracket}` : `Practice: ${action}${amount}${bracket}`;
     }
     default:
       return name;
@@ -249,6 +267,8 @@ export async function attachAssistant(widget, { container, endpoint = '/api/clau
     model: saved.model ?? status.defaults?.model ?? 'opus',
     effort: saved.effort ?? status.defaults?.effort ?? 'medium',
     folded: saved.folded ?? false,
+    /** Width of the open panel in px (null: the default), set by dragging its edge. */
+    width: Number.isFinite(saved.width) && saved.width >= MIN_WIDTH ? Math.round(saved.width) : null,
   };
   const saveSettings = () => {
     try {
@@ -312,11 +332,28 @@ export async function attachAssistant(widget, { container, endpoint = '/api/clau
   const railName = h('span', { class: 'name' });
   const rail = h('div', { class: 'rail' }, railBtn, railName, h('span', { class: 'kbd' }, /Mac|iP/.test(navigator.platform) ? '⌘K' : 'Ctrl K'));
 
-  root.append(rail, head, log, foot);
+  // The edge towards the chart is dragged to make the panel wider or narrower; the chart keeps a width worth looking at.
+  const widest = () => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, (container.parentElement?.clientWidth ?? window.innerWidth) - MIN_CHART));
+  const edge = dragEdge({
+    edge: 'left',
+    label: w().resize,
+    get: () => container.offsetWidth,
+    set: (px) => {
+      settings.width = Math.round(Math.max(MIN_WIDTH, Math.min(widest(), px)));
+      applyFold();
+    },
+    done: () => saveSettings(),
+    reset: () => {
+      settings.width = null;
+      applyFold();
+    },
+  });
+
+  root.append(rail, head, log, foot, edge);
 
   function applyFold() {
     root.classList.toggle('folded', settings.folded);
-    container.style.width = `${settings.folded ? FOLDED_WIDTH : OPEN_WIDTH}px`;
+    container.style.width = `${settings.folded ? FOLDED_WIDTH : Math.min(settings.width ?? OPEN_WIDTH, widest())}px`;
   }
 
   function setFolded(folded, focus = !folded) {
@@ -342,6 +379,8 @@ export async function attachAssistant(widget, { container, endpoint = '/api/clau
     newBtn.setAttribute('aria-label', words.newChat);
     foldBtn.title = words.fold;
     foldBtn.setAttribute('aria-label', words.fold);
+    edge.title = words.resize;
+    edge.setAttribute('aria-label', words.resize);
     railBtn.title = words.open;
     railBtn.setAttribute('aria-label', words.open);
     railName.textContent = words.open;

@@ -528,10 +528,12 @@ test('formula: limits', () => {
   assert.throws(() => compileFormula(hungry), (e) => e instanceof FormulaError && e.params.max === 64 && e.params.n > 64 && e.line === 1);
   // Time: the windows of a formula may add up to 10,000 bars, since a bar can cost that many operations.
   assert.equal(compileFormula('highest(high, 5000) - lowest(low, 5000)').outputs.length, 1);
-  fails('highest(high, 5000) - lowest(low, 5000) + sma(close, 1)', undefined, 'This formula is too heavy');
+  fails('sma(high, 5000) - sma(low, 5000) + sma(close, 1)', undefined, 'This formula is too heavy');
+  // the highest and lowest of long windows cost no more than of short ones, so they are not counted
+  compileFormula('highest(high, 4000) - lowest(low, 4000) + stdev(close, 3000) + wma(close, 2000)');
   fails('stdev(close, 5000) + sma(close, 2)', undefined, 'This formula is too heavy'); // stdev passes over its window twice
   assert.equal(compileFormula('sma(close, 5000) + sma(close, 5000) + ema(close, 5000)').outputs.length, 1, 'equal windows are computed once');
-  assert.throws(() => compileFormula(Array.from({ length: 199 }, (_, i) => `highest(c,${5000 - i})`).join('+').replace(/^/, 'c=close\n'), { maxArrays: 1000 }), (e) => e.template.startsWith('This formula is too heavy') && e.params.n > 900_000);
+  assert.throws(() => compileFormula(Array.from({ length: 199 }, (_, i) => `sma(c,${5000 - i})`).join('+').replace(/^/, 'c=close\n'), { maxArrays: 1000 }), (e) => e.template.startsWith('This formula is too heavy') && e.params.n > 900_000);
   assert.equal(compileFormula('ema(close, 20) - ema(close, 50)', { maxWork: 70 }).outputs.length, 1);
   fails('ema(close, 20) - ema(close, 50)', { maxWork: 69 }, 'This formula is too heavy');
   // A shift of a shift is one shift, and the limit is on the whole of it.

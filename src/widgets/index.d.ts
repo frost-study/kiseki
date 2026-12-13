@@ -112,8 +112,8 @@ export interface PracticeSession {
   /** The account while a session is on, otherwise null. */
   readonly broker: Broker | null;
   /** Orders at the next price. Without a quantity, the one in the practice bar. */
-  buy(qty?: number): void;
-  sell(qty?: number): void;
+  buy(qty?: number, attach?: { stop?: object | null; target?: object | null } | null): void;
+  sell(qty?: number, attach?: { stop?: object | null; target?: object | null } | null): void;
   close(): void;
   setStop(price: number | null): void;
   setTarget(price: number | null): void;
@@ -132,6 +132,12 @@ export interface ChartWidget {
   setLanguage(lang: string): void;
   setLive(on: boolean): void;
   setSampleTrades(on: boolean): void;
+  /**
+   * Settings of a chart type that has some (a footprint's `unit`, `mode`, …): of the one shown, or of the type
+   * named. Values are checked against the type's `static settings`; null puts the defaults back. Kept in
+   * `state.typeOptions`.
+   */
+  setTypeOptions(values: Record<string, any> | null, typeId?: string): void;
   /** Show times in another zone; nothing means the device's zone. */
   setTimeZone(zone?: string | Zone): void;
   /** Overlay another symbol, or take it off again, as the Compare menu does. */

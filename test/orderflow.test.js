@@ -9,7 +9,7 @@ import { resample, timeframeById } from '../src/data/timeframes.js';
 import { OrderBook } from '../src/orderflow/OrderBook.js';
 import { OrderFlow } from '../src/orderflow/OrderFlow.js';
 import { TradeTape, sideOf } from '../src/orderflow/TradeTape.js';
-import { BUY_IMBALANCE, SELL_IMBALANCE, computeFootprint, findImbalances, niceTicks, rowPrice, rowSpan, stackedImbalances } from '../src/orderflow/footprint.js';
+import { BUY_IMBALANCE, SELL_IMBALANCE, UNIT_EXPONENTS, autoUnitExponent, computeFootprint, findImbalances, formatInUnit, niceTicks, rowPrice, rowSpan, sizeDecimals, stackedImbalances, unitExponent, unitLabel } from '../src/orderflow/footprint.js';
 import { cellQuantile, computeDepthGrid, heatColors, luminance } from '../src/orderflow/heatmap.js';
 import { ReplayPlayer } from '../src/replay/ReplayPlayer.js';
 import '../src/series/builtins.js';
@@ -643,4 +643,159 @@ test('liquidity chart type: the book as a heatmap, BBO, bubbles and the profile;
   lone.draw(v2);
   assert.ok(log.strokes > 0);
   assert.deepEqual(lone.lastValues(resolveTheme('dark')).map((e) => e.value), [bars.close[4]]);
+});
+
+/* ───────────── One unit for every number of a footprint ───────────── */
+
+test('footprint units: a unit setting is a power of ten, and the automatic one fits the largest number', () => {
+  assert.deepEqual([1, 10, 100, 1000, 0.01, 0.001, 1e6].map(unitExponent), [0, 1, 2, 3, -2, -3, 6]);
+  assert.deepEqual(['100', '0.1'].map(unitExponent), [2, -1]);
+  for (const bad of [5, 0, -10, 1e7, 1e-4, 'auto', 'compact', NaN, undefined, null]) assert.equal(unitExponent(bad), null, String(bad));
+  assert.deepEqual(UNIT_EXPONENTS, [-3, -2, -1, 0, 1, 2, 3, 4, 5, 6]);
+
+  assert.equal(autoUnitExponent(4086), 0); // four digits fit as they are
+  assert.equal(autoUnitExponent(40_800), 1);
+  assert.equal(autoUnitExponent(103_200), 2);
+  assert.equal(autoUnitExponent(103_200, 3), 3);
+  assert.equal(autoUnitExponent(9999.4), 0);
+  assert.equal(autoUnitExponent(9999.6), 1); // 10,000 once rounded
+  assert.equal(autoUnitExponent(12.34, 4, 2), -2);
+  assert.equal(autoUnitExponent(12.34, 3, 2), -1);
+  assert.equal(autoUnitExponent(0.004, 4, 3), -3);
+  assert.equal(autoUnitExponent(12.34, 4, 0), 0); // never finer than the sizes are quoted
+  assert.equal(autoUnitExponent(0), 0);
+  assert.equal(autoUnitExponent(1e15), 6); // the coarsest unit there is
+
+  assert.deepEqual([sizeDecimals([1, 20, 300]), sizeDecimals([1.5, 2]), sizeDecimals([0.25, 3]), sizeDecimals([0.1234]), sizeDecimals([])], [0, 1, 2, 3, 0]);
+  assert.equal(sizeDecimals([0.1 + 0.2]), 1); // floating-point noise is not a decimal
+
+  assert.deepEqual([formatInUnit(4086, 0), formatInUnit(4086, 1), formatInUnit(40_800, 1), formatInUnit(44, 2), formatInUnit(0, 3)], ['4086', '409', '4080', '0', '0']);
+  assert.deepEqual([formatInUnit(12.3, -2), formatInUnit(-0.5, -1), formatInUnit(NaN, 0)], ['12.30', '0.5', '—']);
+  assert.deepEqual([0, -2, 1, 2, 3, 4, 5, 6].map(unitLabel), ['', '', '×10', '×100', '×1K', '×10K', '×100K', '×1M']);
+});
+
+/** The sample flow with sizes of very different magnitude: 4 to five digits. */
+function unevenFlow() {
+  const flow = sampleFlow();
+  flow.trades.forEach((row, k) => (row.size = k % 7 === 0 ? 20_000 + k * 11 : 3 + (k % 5) * 40));
+  return flow;
+}
+
+/** What the rows of the bars print: not the × between bid and ask, nor the delta and volume under each bar. */
+const rowTexts = (log) => log.texts.filter((r, k) => r[0] !== '×' && !r[0].startsWith('Δ') && !log.texts[k - 1]?.[0].startsWith('Δ'));
+const rowNumbers = (log) => rowTexts(log).map((r) => r[0]);
+
+test('footprint chart type: every number on screen is printed in one unit', () => {
+  const { bars, trades, tickSize } = unevenFlow();
+  const flow = { trades, tickSize };
+  const wide = { a: 0, b: 4, bs: 120, ppx: 0.0005 };
+
+  // automatic: the largest number decides, and the legend says which unit it is
+  let { series } = orderflowChart('footprint', bars, flow);
+  let { ctx, log } = recordingContext();
+  series.draw(view(ctx, wide));
+  const exponent = series.unitExponent;
+  assert.ok(exponent >= 1, 'tens of thousands do not fit in four digits');
+  const bidAsk = [];
+  for (let i = 0; i < 5; i++) {
+    const fp = series.chart.orderflow.footprint(i, series.rowTicks);
+    for (let r = 0; r < fp.rows; r++) bidAsk.push(formatInUnit(fp.bid[r], exponent), formatInUnit(fp.ask[r], exponent));
+  }
+  const printed = rowNumbers(log);
+  assert.ok(printed.length > 20);
+  for (const s of printed) assert.match(s, /^\d{1,4}$/, s);
+  for (const s of bidAsk) assert.ok(printed.includes(s), s);
+  assert.equal(new Set(rowTexts(log).map((r) => r[4].replace('600 ', ''))).size, 1, 'one size of type');
+  assert.equal(series.legend(0, resolveTheme('dark')).find((e) => e.k === 'Unit').v, unitLabel(exponent));
+
+  // a fixed unit is kept whatever the numbers
+  for (const [unit, e] of [['1000', 3], [100, 2], ['1', 0]]) {
+    ({ series } = orderflowChart('footprint', bars, flow, { unit }));
+    ({ ctx, log } = recordingContext());
+    series.draw(view(ctx, { ...wide, bs: 200 }));
+    assert.equal(series.unitExponent, e);
+    const fp = series.chart.orderflow.footprint(0, series.rowTicks);
+    assert.ok(rowNumbers(log).includes(formatInUnit(fp.ask[fp.poc], e)));
+    assert.equal(series.legend(0, resolveTheme('dark')).some((x) => x.k === 'Unit'), e > 0);
+  }
+
+  // a size smaller than half the unit is a zero, printed without a sign in the delta
+  ({ series } = orderflowChart('footprint', bars, flow, { unit: 1000, mode: 'delta' }));
+  ({ ctx, log } = recordingContext());
+  series.draw(view(ctx, wide));
+  const deltas = rowNumbers(log);
+  assert.ok(deltas.includes('0') && !deltas.includes('+0') && !deltas.includes('−0'));
+  assert.ok(deltas.some((s) => /^[+−]\d+$/.test(s)));
+
+  // each number in its own unit, as before the setting: K and M suffixes, and no unit to name
+  ({ series } = orderflowChart('footprint', bars, flow, { unit: 'compact' }));
+  ({ ctx, log } = recordingContext());
+  series.draw(view(ctx, wide));
+  assert.equal(series.unitExponent, null);
+  assert.ok(rowNumbers(log).some((s) => s.endsWith('K')));
+  assert.ok(!series.legend(0, resolveTheme('dark')).some((x) => x.k === 'Unit'));
+
+  // narrower bars leave room for fewer digits: a coarser unit, still one for all
+  ({ series } = orderflowChart('footprint', bars, flow));
+  ({ ctx, log } = recordingContext());
+  series.draw(view(ctx, { ...wide, bs: 62 }));
+  assert.ok(series.unitExponent > exponent);
+  for (const s of rowNumbers(log)) assert.match(s, /^\d{1,3}$/, s);
+});
+
+test('footprint chart type: sizes with decimals keep them, and are never printed finer than they are quoted', () => {
+  const { bars, trades, tickSize } = sampleFlow();
+  trades.forEach((row, k) => (row.size = 0.05 + (k % 6) * 0.25));
+  const { series } = orderflowChart('footprint', bars, { trades, tickSize });
+  const { ctx, log } = recordingContext();
+  series.draw(view(ctx, { a: 0, b: 4, bs: 160, ppx: 0.0005 }));
+  assert.equal(series.unitExponent, -2);
+  for (const s of rowNumbers(log)) assert.match(s, /^\d+\.\d{2}$/, s);
+});
+
+test('chart types describe their settings, and the book along the edge of a heatmap is dragged wider', () => {
+  for (const id of ['footprint', 'liquidity']) {
+    const Type = seriesTypes.get(id);
+    for (const [key, spec] of Object.entries(Type.settings)) {
+      assert.ok(key in Type.defaults, `${id}.${key} has a default`);
+      assert.ok(['select', 'int', 'float', 'bool'].includes(spec.type) && spec.label, `${id}.${key}`);
+      if (spec.type === 'select') assert.ok(spec.options.some(([value]) => value === String(Type.defaults[key])), `${id}.${key} offers its default`);
+    }
+  }
+
+  const { bars } = sampleFlow();
+  const book = [];
+  for (let k = 0; k < 300; k++) {
+    book.push({
+      time: T0 + k * 1000,
+      bids: Array.from({ length: 10 }, (_, j) => [Math.round((100 - 0.01 * (j + 1)) * 100) / 100, 5 + j]),
+      asks: Array.from({ length: 10 }, (_, j) => [Math.round((100 + 0.01 * j) * 100) / 100, 5 + j]),
+    });
+  }
+  const { series, chart } = orderflowChart('liquidity', bars, { book, tickSize: 0.01 });
+  const paint = () => {
+    const v = view(ctx, { a: 0, b: 4, bs: 120, ppx: 0.0005 });
+    series.drawBack(v);
+    series.draw(v);
+  };
+  const set = [];
+  chart.setSeriesOptions = (o) => (Object.assign(series.options, o), set.push(o));
+  const { ctx } = recordingContext();
+  assert.equal(series.handleAt(688, 50, { width: 800, height: 400 }), null, 'nothing to grab before it was drawn');
+  paint();
+  const edge = 800 - (800 * series.options.profileWidth) / 100;
+  assert.equal(series.handleAt(edge - 9, 50, { width: 800, height: 400 }), null);
+  const handle = series.handleAt(edge + 2, 50, { width: 800, height: 400 });
+  assert.equal(handle.cursor, 'ew-resize');
+  handle.move(600, 50);
+  assert.equal(series.options.profileWidth, 25);
+  handle.move(799, 50); // not narrower than the least
+  assert.equal(series.options.profileWidth, 4);
+  handle.move(10, 50); // nor wider than the most
+  assert.equal(series.options.profileWidth, 60);
+  handle.reset();
+  assert.equal(series.options.profileWidth, seriesTypes.get('liquidity').defaults.profileWidth);
+  series.options.profile = false;
+  paint();
+  assert.equal(series.handleAt(edge, 50, { width: 800, height: 400 }), null, 'no book, no edge');
 });

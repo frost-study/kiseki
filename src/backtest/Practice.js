@@ -194,14 +194,14 @@ export class Practice {
     this.#act('order', { ...order });
   }
 
-  /** Buy `qty` at the next price. */
-  buy(qty) {
-    this.submit({ side: 'buy', qty, type: 'market' });
+  /** Buy `qty` at the next price, with a stop and a target set from its fill (`attach`, see Broker.submit) if given. */
+  buy(qty, attach = null) {
+    this.submit({ side: 'buy', qty, type: 'market', ...(attach ? { attach } : {}) });
   }
 
-  /** Sell `qty` at the next price. */
-  sell(qty) {
-    this.submit({ side: 'sell', qty, type: 'market' });
+  /** Sell `qty` at the next price (`attach` as for buy). */
+  sell(qty, attach = null) {
+    this.submit({ side: 'sell', qty, type: 'market', ...(attach ? { attach } : {}) });
   }
 
   /** Close the whole position at the next price. @returns {boolean} false when there is none */

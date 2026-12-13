@@ -113,6 +113,97 @@ export function menuItem({ label, sub, icon, on, kbd, disabled, onclick }) {
   );
 }
 
+/**
+ * An edge that is dragged to resize what it belongs to: a thin strip along one edge of its parent (which must be
+ * positioned). It also works from the keyboard (the arrow keys, Shift for larger steps; Home puts the default back, as a
+ * double click does).
+ * @param {object} o
+ * @param {'top' | 'bottom' | 'left' | 'right'} o.edge the edge of the parent it lies along
+ * @param {string} o.label what it resizes, for assistive technology and the tooltip
+ * @param {() => number} o.get the size now, in px
+ * @param {(px: number) => void} o.set a new size (the callee keeps it within its limits)
+ * @param {() => void} [o.done] after a drag, a key or a reset: the moment to save
+ * @param {() => void} [o.reset] put the default size back
+ * @returns {HTMLElement}
+ */
+export function dragEdge({ edge, label, get, set, done = () => {}, reset }) {
+  const vertical = edge === 'top' || edge === 'bottom';
+  // Towards the edge's own side is larger: a top edge dragged up, a left edge dragged left.
+  const sign = edge === 'top' || edge === 'left' ? -1 : 1;
+  const el = h('div', { class: `grip ${edge}`, role: 'separator', tabindex: 0, 'aria-orientation': vertical ? 'horizontal' : 'vertical', 'aria-label': label, title: label });
+  let from = null;
+  const at = (e) => (vertical ? e.clientY : e.clientX);
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    from = { at: at(e), size: get() };
+    el.setPointerCapture(e.pointerId);
+    el.classList.add('on');
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (from) set(from.size + sign * (at(e) - from.at));
+  });
+  const end = () => {
+    if (!from) return;
+    from = null;
+    el.classList.remove('on');
+    done();
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
+  el.addEventListener('dblclick', () => {
+    if (!reset) return;
+    reset();
+    done();
+  });
+  el.addEventListener('keydown', (e) => {
+    const d = vertical ? { ArrowUp: -1, ArrowDown: 1 }[e.key] : { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (d) set(get() + sign * d * (e.shiftKey ? 64 : 16));
+    else if (e.key === 'Home' && reset) reset();
+    else return;
+    e.preventDefault();
+    done();
+  });
+  return el;
+}
+
+/**
+ * Lets a dialog be dragged by its header, out of the way of what it changes. Once it has moved the page behind it is
+ * no longer dimmed, so a setting can be watched taking effect. A double click on the header puts it back.
+ */
+function movable(dialog, header, backdrop) {
+  let at = { x: 0, y: 0 };
+  let from = null;
+  const place = (x, y) => {
+    at = { x, y };
+    dialog.style.transform = x || y ? `translate(${x}px, ${y}px)` : '';
+    backdrop.classList.toggle('moved', !!(x || y));
+  };
+  header.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button, input, select, a') || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    const r = dialog.getBoundingClientRect();
+    from = { x: e.clientX, y: e.clientY, at, left: r.left - at.x, top: r.top - at.y, width: r.width };
+    header.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  header.addEventListener('pointermove', (e) => {
+    if (!from) return;
+    // The header stays within reach: at least 80px of it inside the window, and never above the top.
+    const view = { w: document.documentElement.clientWidth, h: document.documentElement.clientHeight };
+    const x = Math.max(80 - from.width - from.left, Math.min(view.w - 80 - from.left, from.at.x + e.clientX - from.x));
+    const y = Math.max(-from.top, Math.min(view.h - 40 - from.top, from.at.y + e.clientY - from.y));
+    place(Math.round(x), Math.round(y));
+  });
+  const end = () => (from = null);
+  header.addEventListener('pointerup', end);
+  header.addEventListener('pointercancel', end);
+  header.addEventListener('lostpointercapture', end);
+  header.addEventListener('dblclick', (e) => {
+    if (!e.target.closest('button, input, select, a')) place(0, 0);
+  });
+}
+
 export function openDialog(mount, title, { body, footer, extra } = {}) {
   const close = () => {
     backdrop.remove();
@@ -132,6 +223,7 @@ export function openDialog(mount, title, { body, footer, extra } = {}) {
     footer ? h('footer', null, footer) : null,
   );
   const backdrop = h('div', { class: 'backdrop', onpointerdown: (e) => e.target === backdrop && close() }, dialog);
+  movable(dialog, dialog.firstChild, backdrop);
   mount.append(backdrop);
   document.addEventListener('keydown', onKey, true);
   return { close, dialog };

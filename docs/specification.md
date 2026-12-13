@@ -169,6 +169,10 @@ Display options for small, embedded views: `legend` `priceAxis` `timeAxis` `grid
 Main API: `setData` `update` `append` `prepend` `setHistoryLoader` `setType` `addIndicator` `removeIndicator` `updateIndicator`
 `addComparison` `setTheme` `setTimeZone` `setScaleMode` `showLastBars` `setVisibleTimeRange` `scrollToTime` `fitContent`
 `scrollToRealtime` `trades` `markers` `orderflow` `drawings` `addPriceLine` `removePriceLine` `toCanvas` `serialize` `restore` `on(event, fn)`
+`resetPanes`
+
+`serialize()` saves an indicator with a pane of its own together with that pane's `height`, as a share of the main pane's,
+and `restore()` applies it. The chart emits `'panes'` when heights change.
 
 ### Replay
 
@@ -352,7 +356,11 @@ chart.orderflow.bookOf(i);      // { time, bids, asks }: the book as bar i left 
 **Footprint.** Each bar opened up into its prices.
 
 - Zoomed in, every row prints `bid × ask`; `mode: 'delta'` prints ask − bid and `'volume'` their sum. The font shrinks to as
-  little as 8 px to fit, and a bar whose numbers still do not fit stays as cells. Choosing the type zooms in so they fit,
+  little as 8 px to fit, and a bar whose numbers still do not fit stays as cells.
+- Every number on screen is printed in one unit, so that a glance compares them. `unit: 'auto'` (the default) picks the
+  unit in which the largest number fits the room the bars have; the legend then says, for example, `Unit ×100`. A power of
+  ten (1, 10, 100, … or 0.1, 0.01, 0.001) fixes it, and `'compact'` gives each number its own unit (4086 next to 40.8K).
+  A number smaller than half the unit is printed as a faint 0. The delta and volume under each bar use the same unit. Choosing the type zooms in so they fit,
   and bars may be up to 160 px wide (a chart type can raise the 80 px limit with `static maxSpacing`).
 - Rows are one tick tall, or k ticks when that is too small to read (k from 1, 2, 5, 10, 20, 25, 50, …; `rowTicks` fixes
   it). They are pinned to the tick grid, centred on multiples of k ticks, so a price stays in the same row while you zoom
@@ -385,6 +393,13 @@ chart.orderflow.bookOf(i);      // { time, bids, asks }: the book as bar i left 
   Each step is lighter than the one before on Ink (darker on Paper), so more always reads as more, even in grey. `'ink'`
   is the theme's single heat hue. `curve: 'linear'` makes walls stand out; `'sqrt'` brings out thin liquidity too.
 - Other options: `price` `'bbo'` | `'trades'` | `'both'`, `bubbles`, `bubbleSize`, `bubbleMin`, `profile`, `profileWidth`.
+- `profileWidth` (4 to 60, in percent of the plot) is also set by dragging the edge of the book at the right of the
+  chart; a double click puts the default back. The chart then emits `'series:options'`.
+
+**Settings of a chart type.** In the chart widget, the chart-type menu has a "Footprint settings…" (or "Liquidity heatmap
+settings…") item that opens a dialog with the settings the type declares. They are kept per type in the widget's state, so
+a footprint's unit is still there after an hour of candles. `widget.setTypeOptions({ unit: 100 })` sets them from code (a
+second argument names another type; `null` puts the defaults back).
 
 The building blocks are exported for views of your own: `TradeTape`, `OrderBook`, `OrderFlow`, `computeFootprint`,
 `findImbalances`, `stackedImbalances`, `rowSpan`, `rowPrice`, `computeDepthGrid`, `heatColors`.
@@ -446,7 +461,7 @@ Errors point at the place and say what to do: *Line 2, column 9: Unknown functio
 | Math | `abs` `sqrt` `log` `exp` `floor` `ceil` `sign` `round(x, digits = 0)` `pow(a, b)` `min(a, b, …)` `max(a, b, …)` `clamp(x, lo, hi)` |
 | Logic | `nz(x, y = 0)` `isna(x)` `if(cond, a, b)` |
 
-Window lengths are constant whole numbers from 1 to 5000. `rsi` and `atr` give exactly what the indicators of the same
+Window lengths are constant whole numbers from 1 to 5000. `highest` and `lowest` cost the same whatever the length. `rsi` and `atr` give exactly what the indicators of the same
 name give. `FORMULA_FUNCTIONS` and `FORMULA_SERIES` list all of this with a description each, for a help panel of your
 own (the widget's and the Claude assistant's are built from them).
 
@@ -458,8 +473,8 @@ A formula is text that may come from anywhere: a saved layout, a link, another p
   and no `new Function`, and names are looked up in a table of the language's own, so nothing in the page can be named.
 - **It is bounded.** At most 4000 characters, 400 nodes, 16 outputs, 64 levels of nesting, and windows and look-backs
   of 5000 bars. What it will cost is known before it runs, and limited too: a formula may hold 64 series in memory
-  (every step is an array as long as the data), and its windows may add up to 10,000 bars, which is the most that one
-  bar can cost to compute. A formula over a limit does not compile, and says which.
+  (every step is an array as long as the data), and its windows (other than `highest` and `lowest`, which cost the same at any length) may add up to 10,000 bars, which is
+  the most that one bar can cost to compute. A formula over a limit does not compile, and says which.
 - **It cannot look ahead.** Every node reads rows up to its own and no further. The tests compile random formulas over
   the whole grammar and check that appending bars never changes an earlier result, and that updating bar by bar (the
   forming bar changing several times) equals computing everything at once, exactly.
@@ -773,6 +788,13 @@ seriesTypes.register(DotSeries);
 A type with `static orderflow = true` draws from `chart.orderflow`, and the chart widget loads the feed's order flow while
 it is shown; `static maxSpacing` lets bars grow wider than 80 px.
 
+`static settings` lets a type describe what a user may set, by option name: `{ type: 'select', label, options: [[id, label], …] }`,
+`{ type: 'int' | 'float', label, min, max, step }` or `{ type: 'bool', label }`. The chart widget shows them in a dialog and
+keeps them per type (see `FootprintSeries` and `LiquiditySeries`). A series or an indicator definition may also implement
+`handleAt(x, y, size)` (the indicator's takes `{ x, y, width, height }` and the instance), returning
+`{ cursor, move(x, y), reset?() }` when something of it can be dragged at that point of its pane, as the book of the
+heatmap and the volume profile can; `chart.handleAt(pane, x, y)` asks them.
+
 ### Drawing tools
 
 Give the number of points, how to draw, and how to hit-test. Points are stored as time and price, so drawings stay in place
@@ -922,6 +944,10 @@ The look is "paper and ink", tuned to stay comfortable over long sessions. Color
 | Drag | Pan (keeps gliding when released) |
 | Wheel / pinch | Zoom around the cursor |
 | Drag the price or time axis | Rescale (double-click to reset) |
+| Drag a pane border | Resize the panes (double-click to make them even again) |
+| Drag the outer edge of a volume profile, or the book of the liquidity heatmap | Make it wider or narrower (double-click to reset) |
+| Drag the top edge of the strategy tester, or the left edge of the Claude panel | Resize it (arrow keys when focused; double-click to reset) |
+| Drag a dialog's title bar | Move it aside, and the page behind is no longer dimmed, so a setting can be watched taking effect (double-click the title to put it back) |
 | ← → / ↑ ↓ / Home / End | Pan / zoom / oldest / latest |
 | Esc / Delete | Cancel drawing / remove the selected drawing |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo a change to the drawings |

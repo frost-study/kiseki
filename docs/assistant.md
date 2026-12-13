@@ -85,26 +85,37 @@ Some things to ask:
 - "Replay from a week ago at 10 bars a second"
 - "Show me where the close is above the 200-bar average and the 3-bar RSI is under 15"
 - "Test buying a break of the 20-bar high and leaving below the 10-bar low, with a 2 ATR stop. Then try it on 4h"
-- "Start a replay a month back, buy, and put a stop one percent under the entry"
+- "Start a replay a month back, buy with a stop one percent under the entry, and step until it fills"
+- "On which weekday does this symbol move most, and how does its hourly return correlate with NOVA's?"
 
 The symbols in the demo are synthetic, and Claude says so; it does not give advice to buy or sell.
 
 ## What Claude can do on the chart
 
 Each message carries a short summary of the chart (symbol, timeframe, what is on it, the visible range), and the first in a
-conversation also the catalog of symbols, timeframes, chart types, indicators with their inputs, and drawing tools. Times
+conversation also the catalog of symbols, timeframes, chart types with their settings, indicators with their inputs, and drawing tools. Times
 go both ways as ISO 8601 in the chart's time zone.
 
 | Reads | Changes |
 |---|---|
-| `get_chart_state`: what is on the chart, and the catalog | `set_symbol`, `set_timeframe`, `set_chart_type` |
+| `get_chart_state`: what is on the chart, and the catalog | `set_symbol`, `set_timeframe`, `set_chart_type` (with the settings of types that have them, such as the footprint's mode and rows) |
 | `get_bars`: OHLCV as CSV (up to 500 rows; longer ranges are merged into groups of bars) | `add_indicator`, `update_indicator`, `remove_indicator` |
-| `get_indicator_values`: an indicator's plotted values | `add_drawing`, `remove_drawing` (trend lines, rays, levels, rectangles, Fibonacci…) |
+| `get_indicator_values`: an indicator's plotted values (a formula's columns by the names it gives them) | `add_drawing`, `update_drawing` (move or recolor), `remove_drawing` (trend lines, rays, levels, rectangles, Fibonacci…) |
 | `capture_chart`: a picture of the chart as it is on screen | `add_price_line`, `remove_price_line` |
-| `get_order_flow`: buying and selling per bar, a bar's footprint (with imbalances), the order book (the last hours of trading) | `set_view` (a time range, the last N bars, a moment, fit all), `set_price_scale` (linear, log, percent, auto) |
-| | `set_display` (theme, language, time zone, live updates, sample trades), `compare`, `replay` |
+| `get_order_flow`: buying and selling per bar, a bar's footprint (with imbalances and their ratios), the order book (the last hours of trading) | `set_view` (a time range, the last N bars, a moment, fit all), `set_price_scale` (linear, log, percent, auto) |
+| `analyze`: statistics of formulas over many bars (see below) | `set_display` (theme, language, time zone, live updates, sample trades), `compare` |
+| | `replay`: start, play, step (also until the practice account gets a fill), back, seek, stop |
 | | `backtest`: test rules written as formulas, or a registered strategy, and get the statistics and the trades back |
-| | `practice`: buy, sell, close, and place a stop or a target on a replay's simulated account |
+| | `practice`: buy or sell (with a stop and a target set from the fill), close, move the stop or the target, the account with its costs, and a report of the session so far |
+
+`analyze` answers questions about many bars in one call, so Claude need not read them row by row. It takes up to eight
+formulas by name (`{ "ret": "(close / close[1] - 1) * 100" }`) and gives, for each, the count, mean, median, standard
+deviation, the minimum and maximum with their times, the sum, and the first and last value, over all the bars on the chart
+or a range. A `where` condition picks the bars counted; `by` gives one row per weekday, month, year, hour or day on the
+chart's clock; `top` lists the bars with the largest and smallest value; `correlate` correlates the values with each other;
+`versus` runs the same formulas on another symbol's bars of the same timeframe, pairs them by time and correlates each
+value between the two. During a replay it sees only what the replay has shown, and pairs nothing of the other symbol from
+the replay's last bar on.
 
 Claude can also write [formulas](specification.md#formulas): `add_indicator` with the id `formula` and
 `{ expr: 'ema(close, 20) - ema(close, 50)' }` puts a typed indicator on the chart, and `backtest` takes its rules in the

@@ -190,9 +190,23 @@ button { font: inherit; color: inherit; }
 .replay .up, .tester .up { color: var(--kc-up); }
 .replay .down, .tester .down { color: var(--kc-down); }
 
+/* ───── Edges that are dragged to resize (the tester's top, the Claude panel's side) ───── */
+.grip { position: absolute; z-index: 6; touch-action: none; outline: none; }
+.grip.top, .grip.bottom { left: 0; right: 0; height: 9px; cursor: row-resize; }
+.grip.left, .grip.right { top: 0; bottom: 0; width: 9px; cursor: col-resize; }
+.grip.top { top: -5px; }
+.grip.bottom { bottom: -5px; }
+.grip.left { left: -5px; }
+.grip.right { right: -5px; }
+.grip::after { content: ''; position: absolute; background: var(--kc-text); opacity: 0; transition: opacity .12s; }
+.grip.top::after, .grip.bottom::after { left: 0; right: 0; top: 3px; height: 2px; }
+.grip.left::after, .grip.right::after { top: 0; bottom: 0; left: 3px; width: 2px; }
+.grip:hover::after, .grip:focus-visible::after { opacity: .35; }
+.grip.on::after { opacity: .7; }
+
 /* ───── Strategy tester: the panel under the chart ───── */
-.kw-workspace > .tester { flex: none; height: 236px; }
-.tester { display: flex; flex-direction: column; border-top: 1px solid var(--kc-border); min-height: 0; }
+.kw-workspace > .tester { flex: none; height: 236px; min-height: 96px; max-height: calc(100% - 250px); }
+.tester { position: relative; display: flex; flex-direction: column; border-top: 1px solid var(--kc-border); min-height: 0; }
 .tester[hidden] { display: none; }
 .tester-bar {
   flex: none; display: flex; align-items: center; gap: 2px;
@@ -321,6 +335,10 @@ button { font: inherit; color: inherit; }
   font-size: 15px; font-weight: 600; line-height: 1.3;
 }
 .dialog header .grow { flex: 1; }
+/* A dialog is dragged by its header; once moved, what is behind it is shown undimmed. */
+.dialog header { cursor: move; touch-action: none; user-select: none; -webkit-user-select: none; }
+.dialog header .btn, .dialog header input, .dialog header select { cursor: pointer; }
+.backdrop.moved { background: transparent; }
 .dialog .body { padding: 6px 8px 10px; overflow-y: auto; }
 .dialog .search {
   margin: 10px 8px 4px; padding: 0 10px; height: 34px; width: calc(100% - 16px);
@@ -341,6 +359,7 @@ button { font: inherit; color: inherit; }
 }
 .field select { font-family: var(--kc-font); }
 .field input[type='color'] { padding: 2px; cursor: pointer; }
+.field input[type='checkbox'] { display: block; width: 16px; height: 16px; padding: 0; margin: 0 0 0 auto; accent-color: var(--kc-text); cursor: pointer; }
 .form:empty { display: none; }
 
 /* A formula: the text, what is wrong with it, and the list of what can be written. */

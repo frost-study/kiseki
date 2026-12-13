@@ -171,3 +171,75 @@ export function niceTicks(n) {
     }
   }
 }
+
+/* ───────────── Numbers in one unit ───────────── */
+
+/** Units a footprint can print its numbers in: powers of ten from a thousandth to a million. */
+export const UNIT_EXPONENTS = [-3, -2, -1, 0, 1, 2, 3, 4, 5, 6];
+
+/**
+ * The power of ten of a unit setting: 100 → 2, 0.01 → −2. Anything that is not a power of ten in range
+ * (and 'auto', and 'compact') gives null.
+ * @param {number | string} unit
+ * @returns {number | null}
+ */
+export function unitExponent(unit) {
+  const u = Number(unit);
+  if (!(u > 0) || !Number.isFinite(u)) return null;
+  const e = Math.round(Math.log10(u));
+  return Math.abs(u - 10 ** e) <= 1e-9 * u && e >= UNIT_EXPONENTS[0] && e <= UNIT_EXPONENTS.at(-1) ? e : null;
+}
+
+/**
+ * Decimals the sizes are quoted in (0 to 3): the fewest with which every value is whole.
+ * @param {Iterable<number>} values
+ */
+export function sizeDecimals(values) {
+  let d = 0;
+  for (const v of values) {
+    while (d < 3) {
+      const scaled = Math.abs(v) * 10 ** d;
+      if (Math.abs(scaled - Math.round(scaled)) <= 1e-7 * Math.max(1, scaled)) break;
+      d++;
+    }
+    if (d === 3) break;
+  }
+  return d;
+}
+
+/**
+ * The unit in which the largest number takes at most `digits` digits, and no finer than the sizes are quoted
+ * (`decimals`): one unit for every number, so that they can be compared at a glance.
+ * @param {number} max the largest number to print (its absolute value)
+ * @param {number} [digits] digits the largest number may take (4)
+ * @param {number} [decimals] decimals of the sizes (0: whole numbers)
+ * @returns {number} the exponent of the unit (2: hundreds)
+ */
+export function autoUnitExponent(max, digits = 4, decimals = 0) {
+  const finest = Math.max(UNIT_EXPONENTS[0], 0 - Math.max(0, Math.round(decimals)));
+  if (!(max > 0) || !Number.isFinite(max)) return Math.min(0, finest);
+  digits = Math.max(1, Math.round(digits));
+  let e = Math.max(finest, Math.floor(Math.log10(max)) + 1 - digits);
+  // 9,999.6 is 10,000 once rounded: one digit more than its logarithm says.
+  while (Math.round(max / 10 ** e) >= 10 ** digits) e++;
+  return Math.min(e, UNIT_EXPONENTS.at(-1));
+}
+
+/**
+ * A number in a unit. Units above one count in the unit (4,086 in tens is 409: what the unit is has to be said
+ * next to the numbers); units below one are decimals (0.01: 12.30). The sign is the caller's.
+ * @param {number} v
+ * @param {number} exponent the unit's power of ten
+ */
+export function formatInUnit(v, exponent) {
+  if (v !== v) return '—';
+  const a = Math.abs(v);
+  return exponent >= 0 ? String(Math.round(a / 10 ** exponent)) : a.toFixed(-exponent);
+}
+
+/** A unit above one as a factor: ×10, ×1K, ×1M ('' for one and below, where the numbers say it themselves). */
+export function unitLabel(exponent) {
+  if (!(exponent > 0)) return '';
+  const lead = 10 ** (exponent % 3);
+  return `×${lead === 1 && exponent < 3 ? '' : lead}${['', 'K', 'M', 'B'][Math.floor(exponent / 3)] ?? ''}`;
+}

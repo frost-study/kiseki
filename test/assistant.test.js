@@ -8,7 +8,9 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import '../src/drawings/tools.js';
 import '../src/indicators/builtins.js';
+import '../src/indicators/formula.js';
 import '../src/series/builtins.js';
+import '../src/series/orderflow.js';
 import { createActions, checkInput, isoTime, parseTime } from '../src/assistant/actions.js';
 import { sseParser } from '../src/assistant/client.js';
 import { describeTool, renderMarkdown } from '../src/assistant/panel.js';
@@ -58,7 +60,10 @@ function fakeWidget(bars = 300) {
     invalidate() {},
     visibleBars: () => [bars - 100, bars - 1],
     addIndicator(id, inputs, styles) {
-      const ind = new Indicator(indicators.get(id), inputs, styles ?? {});
+      // As the chart does: a definition whose plots follow from its inputs (a formula) is made for them.
+      const base = indicators.get(id);
+      const filled = { ...Object.fromEntries(Object.entries(base.inputs ?? {}).map(([key, spec]) => [key, spec.default])), ...inputs };
+      const ind = new Indicator(base.specialize ? base.specialize(filled) : base, inputs, styles ?? {});
       ind.setData(data);
       this.indicators.push(ind);
       return ind;
@@ -94,12 +99,18 @@ function fakeWidget(bars = 300) {
   };
   chart.drawings = new DrawingManager(chart);
   const feed = new DemoFeed({ ticks: 4000, fineDays: 2 });
-  const state = { symbol: 'FABLE', tf: '1h', compare: [], live: true, theme: 'auto', scheme: 'wa', lang: 'ja', speed: 20 };
+  const state = { symbol: 'FABLE', tf: '1h', compare: [], live: true, theme: 'auto', scheme: 'wa', lang: 'ja', speed: 20, typeOptions: {} };
   const widget = {
     chart,
     feed,
     state,
     setType: (t) => chart.setType(t),
+    setTypeOptions(values, id = chart.type) {
+      const kept = { ...state.typeOptions };
+      if (values === null) delete kept[id];
+      else kept[id] = { ...kept[id], ...values };
+      state.typeOptions = kept;
+    },
     setTheme(theme, scheme) {
       state.theme = theme;
       state.scheme = scheme;
@@ -257,6 +268,10 @@ test('assistant actions: drawings at times and prices, one undo step each', asyn
   assert.equal(chart.drawings.items.length, 1);
   assert.match(textOf(await actions.run('remove_drawing', { ref: 'all' })), /removed 1 drawing$/);
   assert.ok((await actions.run('remove_drawing', { ref: 'd999' })).isError);
+  const none = await actions.run('remove_drawing', { ref: 'all' });
+  assert.ok(!none.isError, 'nothing to remove is not a mistake');
+  assert.match(textOf(none), /there were no drawings/);
+  assert.ok(!(await actions.run('remove_indicator', { ref: 'all' })).isError);
 });
 
 test('assistant actions: price lines, view, scale, display', async () => {
@@ -267,7 +282,9 @@ test('assistant actions: price lines, view, scale, display', async () => {
   assert.equal(actions.snapshot().priceLines[0].title, 'target');
   await actions.run('remove_price_line', { ref: line.ref });
   assert.equal(chart.priceLines.length, 0);
-  assert.ok((await actions.run('remove_price_line', { ref: 'all' })).isError);
+  const none = await actions.run('remove_price_line', { ref: 'all' });
+  assert.ok(!none.isError);
+  assert.match(textOf(none), /there were no price lines/);
 
   await actions.run('set_view', { from: '2026-11-03', to: '2026-11-05' });
   assert.deepEqual(calls.at(-1), ['range', Date.UTC(2026, 10, 2, 15), Date.UTC(2026, 10, 4, 15)]);
@@ -321,7 +338,8 @@ test('assistant actions: order flow per bar, as a footprint, and the book, never
   assert.equal(fp[1], '# footprint of the bar at 2026-11-14T20:00:00+09:00: 3 rows of 1 tick (0.01 each)');
   assert.equal(fp[2], '# buy 40, sell 10, delta 30, volume 50, VWAP 105.00, trades 4, point of control 105.01');
   assert.equal(fp[3], '# stacked imbalances: none');
-  assert.deepEqual(fp.slice(4), ['price,bid,ask,delta,imbalance', '105.01,0,30,30,buy', '105.00,2,10,8,', '104.99,8,0,-8,'], 'highest price first; 30 bought at 105.01 is over 3 × the 2 sold one tick lower');
+  assert.match(fp[4], /^# imbalance \(diagonal, flagged at 3x or more\): buy = ask of the row \/ bid of the row below/);
+  assert.deepEqual(fp.slice(5), ['price,bid,ask,delta,imbalance', '105.01,0,30,30,buy 15x', '105.00,2,10,8,', '104.99,8,0,-8,'], 'highest price first; 30 bought at 105.01 is 15 × the 2 sold one tick lower');
   const coarse = textOf(await actions.run('get_order_flow', { view: 'footprint', ticks: 5 })).split('\n');
   assert.match(coarse[1], /1 rows of 5 ticks \(0\.05 each\)/);
   assert.match(textOf(await actions.run('get_order_flow', { view: 'footprint', time: '2026-11-14T12:30' })), /no trades in the bar at 2026-11-14T12:00:00\+09:00/);
@@ -470,16 +488,14 @@ test('assistant actions: a backtest that cannot run says why and leaves the test
   assert.deepEqual(widget.tester.config.inputs['ma-cross'], { fast: 5, slow: 30 });
 });
 
-test('assistant actions: practice trades on the replay, fills only on later prices, and says what the account holds', async () => {
-  const { actions, widget } = fakeWidget();
-  assert.match(textOf(await actions.run('practice', { action: 'buy', qty: 1 })), /no replay is on/);
-
+/** A replay and a practice session behind the widget, as the chart's practice bar holds them (without a DOM). */
+function practiseOn(widget, options = { capital: 100_000 }) {
   const replay = new Replay({ sources: widget.feed.replaySources('FABLE', '1h'), timeframe: '1h' });
   replay.seekTo(Math.floor(replay.length / 2));
   let session = null;
   widget.replay = () => replay;
   widget.setPractice = (on) => {
-    session = on ? new Practice(replay, { capital: 100_000 }) : null;
+    session = on ? new Practice(replay, options) : null;
     if (session) session.sync();
   };
   widget.practice = {
@@ -489,16 +505,26 @@ test('assistant actions: practice trades on the replay, fills only on later pric
     get broker() {
       return session.broker;
     },
-    buy: (qty) => session.buy(qty),
-    sell: (qty) => session.sell(qty),
+    buy: (qty, attach) => session.buy(qty ?? 1, attach),
+    sell: (qty, attach) => session.sell(qty ?? 1, attach),
     close: () => session.close(),
     setStop: (price) => session.setStop(price),
     setTarget: (price) => session.setTarget(price),
+    report: () => session.report(),
+    sync: () => session?.sync(),
   };
   const step = () => {
     replay.stepBar();
-    session.sync();
+    session?.sync();
   };
+  return { replay, step };
+}
+
+test('assistant actions: practice trades on the replay, fills only on later prices, and says what the account holds', async () => {
+  const { actions, widget } = fakeWidget();
+  assert.match(textOf(await actions.run('practice', { action: 'buy', qty: 1 })), /no replay is on/);
+
+  const { replay, step } = practiseOn(widget);
 
   // Asking how things stand, or for a level, does not start a session; an order does, unless it is for nothing.
   assert.equal(JSON.parse(textOf(await actions.run('practice', { action: 'status' }))).practice, 'off');
@@ -537,6 +563,263 @@ test('assistant actions: practice trades on the replay, fills only on later pric
   assert.match(textOf(await actions.run('practice', { action: 'end' })), /practice ended/);
   assert.ok(!widget.practice.active);
   assert.ok(!('practice' in JSON.parse(textOf(await actions.run('get_chart_state', {})))));
+});
+
+test('assistant actions: practice brackets, levels on the tick, stepping until a fill, the costs and a report', async () => {
+  const { actions, widget } = fakeWidget();
+  practiseOn(widget, { capital: 100_000, commission: 0.001, slippage: 0.02, tickSize: 0.01 });
+  const run = async (input) => {
+    const result = await actions.run('practice', input);
+    return { result, body: textOf(result) };
+  };
+  assert.match((await run({ action: 'report' })).body, /"practice":"off"/, 'a report before anything was traded');
+  assert.match(textOf(await actions.run('replay', { action: 'step', until: 'fill' })), /needs a practice session/);
+  assert.match(textOf(await actions.run('replay', { action: 'play', until: 'fill' })), /goes with action 'step'/);
+
+  // A bracket fixed in advance must lie on the right side of the price.
+  let { result, body } = await run({ action: 'buy', qty: 2, stop: { price: 1e9 } });
+  assert.ok(result.isError);
+  assert.match(body, /stop\.price must be below the price/);
+  ({ result, body } = await run({ action: 'buy', qty: 2, stop: { percent: 1, distance: 3 } }));
+  assert.match(body, /stop is one of/);
+  ({ result, body } = await run({ action: 'stop', price: 1, stop: { percent: 1 } }));
+  assert.match(body, /go with 'buy' and 'sell'/);
+  assert.ok(!widget.practice.active, 'none of that started a session');
+
+  ({ result, body } = await run({ action: 'buy', qty: 2, stop: { percent: 5 }, target: { distance: 500 } }));
+  assert.ok(!result.isError, body);
+  assert.match(JSON.parse(body).note, /set from the fill price/);
+  const stepped = JSON.parse(textOf(await actions.run('replay', { action: 'step', until: 'fill' })));
+  assert.equal(stepped.stepped, 1, 'the order fills in the next bar');
+  assert.equal(stepped.stoppedBy, 'a fill');
+  assert.equal(stepped.fills[0].side, 'buy');
+  const fill = stepped.fills[0].price;
+  assert.equal(stepped.practice.stop, +(fill * 0.95).toFixed(2), 'the stop stands from the fill, on the tick');
+  assert.equal(stepped.practice.target, +(fill + 500).toFixed(2));
+  assert.ok(!/\.\d{11,}/.test(String(stepped.last.volume)), `${stepped.last.volume} is rounded`);
+
+  // What the account costs, and how the figures add up.
+  const status = JSON.parse((await run({ action: 'status' })).body);
+  assert.deepEqual(status.costs, { commissionPercent: 0.1, slippageTicks: 2 });
+  assert.ok(status.feesPaid > 0);
+  assert.ok(Math.abs(status.profit - (status.closedProfit + status.openProfit - status.feesPaid)) < 0.03, JSON.stringify(status));
+
+  // A level that is not on the tick is held, and reported, on it.
+  const moved = JSON.parse((await run({ action: 'stop', price: fill - 10.123 })).body);
+  assert.equal(moved.stop, +(fill - 10.12).toFixed(2));
+  assert.equal(widget.practice.broker.stop, moved.stop, 'the broker holds the same price that is reported');
+
+  // Stepping until the stop or the target fills (or the most bars it steps).
+  const out = JSON.parse(textOf(await actions.run('replay', { action: 'step', until: 'fill', bars: 300 })));
+  assert.match(out.stoppedBy, /^(a fill|no fill in 300 bars|the replay reached the end)/);
+  if (out.stoppedBy === 'a fill') assert.match(out.fills[0].by, /protective stop|target/);
+  else await run({ action: 'close' });
+  if (widget.practice.broker.position.side !== 'flat') await actions.run('replay', { action: 'step' });
+  assert.match(textOf(await actions.run('replay', { action: 'step', until: 'fill' })), /nothing can fill/);
+
+  const lines = (await run({ action: 'report', trades: 5 })).body.split('\n');
+  const head = JSON.parse(lines[0]);
+  assert.equal(head.closedTrades, 1);
+  assert.equal(head.wins + head.losses, 1);
+  assert.ok(head.feesPaid > 0 && Math.abs(head.feesPaid - widget.practice.broker.costs) < 0.01);
+  assert.equal(lines[1], '# the latest 1 of 1 trades');
+  assert.match(lines[3], /^1,long,/);
+  assert.ok(widget.practice.active, 'a report does not end the session');
+});
+
+test('assistant actions: a footprint of a bar wider than 4000 ticks picks its rows, or says what ticks to use', async () => {
+  const { actions, widget } = fakeWidget();
+  const last = T0 + 299 * HOUR;
+  const trades = TradeTape.from([
+    { time: last + 60_000, price: 100, size: 5, side: 'buy' },
+    { time: last + 120_000, price: 150, size: 3, side: 'sell' },
+  ]);
+  widget.feed.orderFlow = () => ({ trades, book: null, tickSize: 0.01 });
+  const fp = await actions.run('get_order_flow', { view: 'footprint' });
+  assert.ok(!fp.isError, textOf(fp));
+  assert.match(textOf(fp), /# footprint of the bar at .*: 26 rows of 200 ticks \(2 each\)/);
+  assert.match(textOf(fp), /# buy 5, sell 3/);
+  const fine = await actions.run('get_order_flow', { view: 'footprint', ticks: 1 });
+  assert.ok(fine.isError);
+  assert.match(textOf(fine), /spans 5001 ticks, which is 5001 rows at ticks = 1; .* use ticks of at least 2/);
+  assert.ok(!(await actions.run('get_order_flow', { view: 'footprint', ticks: 2 })).isError);
+  assert.match(textOf(await actions.run('get_order_flow', { view: 'bars', last: 1 })), /trades 2$/m, 'the bar has trades');
+});
+
+test('assistant actions: indicator columns carry the names a formula gives, and times keep every digit', async () => {
+  const { actions } = fakeWidget();
+  const added = JSON.parse(textOf(await actions.run('add_indicator', { id: 'formula', inputs: { expr: 'fast = sma(close, 3)\nslow = sma(close, 9)\nfast\nslow\ntime' } })));
+  const rows = textOf(await actions.run('get_indicator_values', { ref: added.ref, last: 1 })).split('\n');
+  assert.equal(rows[0], 'time,fast,slow,time');
+  assert.equal(rows[1].split(',')[3], String(T0 + 299 * HOUR), 'an epoch-ms time is not cut to ten digits');
+  const single = JSON.parse(textOf(await actions.run('add_indicator', { id: 'formula', inputs: { expr: 'k = sma(close, 3)' } })));
+  assert.equal(textOf(await actions.run('get_indicator_values', { ref: single.ref, last: 1 })).split('\n')[0], 'time,k');
+  const bare = JSON.parse(textOf(await actions.run('add_indicator', { id: 'formula', inputs: { expr: 'sma(close, 3) - sma(close, 9)' } })));
+  assert.equal(textOf(await actions.run('get_indicator_values', { ref: bare.ref, last: 1 })).split('\n')[0], 'time,"sma(close, 3) - sma(close, 9)"');
+});
+
+test('assistant actions: chart type settings are checked, kept, listed in the catalog and shown when changed', async () => {
+  const { actions, widget, chart } = fakeWidget();
+  const { catalog } = actions.snapshot({ catalog: true });
+  assert.deepEqual(catalog.chartTypeSettings.footprint.mode, { kind: 'choice', options: ['bidask', 'delta', 'volume'], default: 'bidask' });
+  assert.deepEqual(catalog.chartTypeSettings.footprint.rowTicks, { kind: 'int', min: 0, max: 10000, default: 0 });
+  assert.equal(catalog.chartTypeSettings.candlestick, undefined);
+  const bad = await actions.run('set_chart_type', { type: 'footprint', options: { mode: 'heat', depth: 3 } });
+  assert.ok(bad.isError);
+  assert.match(textOf(bad), /mode must be one of bidask, delta, volume; there is no setting depth; .*footprint takes \{"mode"/);
+  assert.equal(chart.type, 'candlestick', 'a refused call changes nothing');
+  assert.match(textOf(await actions.run('set_chart_type', { type: 'line', options: { mode: 'delta' } })), /line has no settings; the types that have some are .*footprint/);
+  const ok = JSON.parse(textOf(await actions.run('set_chart_type', { type: 'footprint', options: { mode: 'delta', rowTicks: 5, poc: true } })));
+  assert.deepEqual(ok, { chartType: 'footprint', options: { mode: 'delta', rowTicks: 5 } }, 'a setting left at its default is not repeated');
+  assert.deepEqual(widget.state.typeOptions.footprint, { mode: 'delta', rowTicks: 5, poc: true });
+  assert.deepEqual(actions.snapshot().chartTypeOptions, { mode: 'delta', rowTicks: 5 });
+  await actions.run('set_chart_type', { type: 'footprint', options: null });
+  assert.equal(actions.snapshot().chartTypeOptions, undefined, 'null puts the defaults back');
+});
+
+test('assistant actions: update_drawing moves and recolors a drawing in one undo step', async () => {
+  const { actions, chart } = fakeWidget();
+  const { ref } = JSON.parse(textOf(await actions.run('add_drawing', { tool: 'trend', points: [{ time: T0, price: 100 }, { time: T0 + HOUR, price: 101 }] })));
+  const moved = JSON.parse(textOf(await actions.run('update_drawing', { ref, points: [{ time: T0 + 2 * HOUR, price: 102 }, { time: T0 + 3 * HOUR, price: 103 }], color: '#c33' })));
+  assert.deepEqual(chart.drawings.items[0].points, [{ t: T0 + 2 * HOUR, p: 102 }, { t: T0 + 3 * HOUR, p: 103 }]);
+  assert.equal(moved.color, '#c33');
+  assert.equal(moved.points[0].time, isoTime(T0 + 2 * HOUR, chart.zone));
+  assert.match(textOf(await actions.run('update_drawing', { ref, points: [{ time: T0, price: 1 }] })), /trend has 2 points; give all 2, not 1/);
+  assert.match(textOf(await actions.run('update_drawing', { ref })), /give the new points, a color, or both/);
+  assert.match(textOf(await actions.run('update_drawing', { ref: 'd999', color: 'red' })), /no drawing d999/);
+  chart.drawings.undo();
+  assert.deepEqual(chart.drawings.items[0].points, [{ t: T0, p: 100 }, { t: T0 + HOUR, p: 101 }]);
+  assert.equal(chart.drawings.items[0].color, null);
+});
+
+/* ───── analyze ───── */
+
+/** analyze's answer as { notes, tables }: the # lines, and each CSV block as rows of fields keyed by its header. */
+function analysis(body) {
+  const notes = [];
+  const tables = [];
+  let current = null;
+  for (const line of body.split('\n')) {
+    if (line.startsWith('#')) {
+      notes.push(line);
+      current = null;
+    } else if (!current) {
+      current = { header: line.split(','), rows: [] };
+      tables.push(current);
+    } else current.rows.push(Object.fromEntries(line.split(',').map((v, k) => [current.header[k], v])));
+  }
+  return { notes, tables };
+}
+
+test('assistant analyze: statistics of formulas over a range, with where, by, top and correlate', async () => {
+  const { actions, chart } = fakeWidget();
+  const run = async (input) => {
+    const result = await actions.run('analyze', input);
+    assert.ok(!result.isError, textOf(result));
+    return analysis(textOf(result));
+  };
+  // volume is 1000 + i: over the last ten bars 1290 … 1299.
+  let { notes, tables } = await run({ values: { vol: 'volume', body: 'close - open', up: 'close > open' }, last: 10 });
+  assert.match(notes[0], /^# FABLE 1h: 10 bars from 2026-11-14T11:00:00\+09:00 to 2026-11-14T20:00:00\+09:00$/);
+  const [vol, body, up] = tables[0].rows;
+  assert.deepEqual(
+    { ...vol },
+    { value: 'vol', count: '10', unknown: '0', mean: '1294.5', median: '1294.5', stdev: '3.02765', min: '1290', min_time: isoTime(T0 + 290 * HOUR, chart.zone), max: '1299', max_time: isoTime(T0 + 299 * HOUR, chart.zone), sum: '12945', first: '1290', last: '1299' },
+  );
+  assert.equal(body.mean, '0.5');
+  assert.equal(body.stdev, '0');
+  assert.equal(up.mean, '1', 'a condition counts as 1 or 0');
+
+  // Unknown values (a window still filling) are left out and counted.
+  ({ tables } = await run({ values: { avg: 'sma(volume, 5)' }, last: 300 }));
+  assert.equal(tables[0].rows[0].unknown, '4');
+  assert.equal(tables[0].rows[0].count, '296');
+
+  ({ notes, tables } = await run({ values: { vol: 'volume' }, last: 10, where: 'volume % 2 == 0' }));
+  assert.match(notes[0], /; 5 of them where volume % 2 == 0/);
+  assert.equal(tables[0].rows[0].count, '5');
+  assert.equal(tables[0].rows[0].min, '1290');
+
+  // Groups on the chart's clock (Tokyo): the first bar is 09:00 on Monday 2 November.
+  ({ notes, tables } = await run({ values: { vol: 'volume' }, by: 'weekday' }));
+  const days = tables[1].rows;
+  assert.deepEqual(days.map((r) => r.weekday), ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+  const monday = [...Array(300).keys()].filter((i) => new Date(T0 + i * HOUR + 9 * HOUR).getUTCDay() === 1);
+  assert.equal(days[0].count, String(monday.length));
+  assert.equal(days[0].min, '1000');
+  assert.equal(days.reduce((acc, r) => acc + Number(r.count), 0), 300);
+  ({ tables } = await run({ values: { vol: 'volume' }, by: 'hour', from: '2026-11-02T09:00', to: '2026-11-02T11:00' }));
+  assert.deepEqual(tables[1].rows.map((r) => [r.hour, r.sum]), [['09:00', '1000'], ['10:00', '1001'], ['11:00', '1002']]);
+
+  ({ notes, tables } = await run({ values: { vol: 'volume', neg: '-volume' }, top: 2, correlate: true }));
+  assert.match(notes.at(-2), /the 2 bars with the largest vol, then the 2 with the smallest/);
+  assert.deepEqual(tables[1].rows.map((r) => [r.kind, r.rank, r.vol]), [['largest', '1', '1299'], ['largest', '2', '1298'], ['smallest', '1', '1000'], ['smallest', '2', '1001']]);
+  assert.equal(tables[1].rows[0].time, isoTime(T0 + 299 * HOUR, chart.zone));
+  assert.deepEqual(tables[2].rows, [{ value: 'vol', vol: '1', neg: '-1.000' }, { value: 'neg', vol: '-1.000', neg: '1' }]);
+
+  const none = textOf(await actions.run('analyze', { values: { vol: 'volume' }, where: 'volume < 0' }));
+  assert.match(none, /no bar meets the condition/);
+});
+
+test('assistant analyze: formula errors say where, and bad requests say what is allowed', async () => {
+  const { actions } = fakeWidget();
+  const fails = async (input, pattern) => {
+    const result = await actions.run('analyze', input);
+    assert.ok(result.isError, JSON.stringify(input));
+    assert.match(textOf(result), pattern);
+  };
+  await fails({ values: { x: 'smaa(close, 3)' } }, /^values\.x: Unknown function .smaa.*\(line 1, column 1\)$/);
+  await fails({ values: { x: 'close' }, where: 'close >' }, /^where: .*\(line 1, column \d+\)$/);
+  await fails({ values: { x: 'close' }, where: 'close' }, /where must be a condition/);
+  await fails({ values: {} }, /at least one formula/);
+  await fails({ values: Object.fromEntries([...Array(9).keys()].map((k) => [`v${k}`, 'close'])) }, /at most 8 values/);
+  await fails({ values: { 'my value': 'close' } }, /a value's name is a word/);
+  await fails({ values: { x: 3 } }, /values\.x should be string/);
+  await fails({ values: { x: 'close' }, from: '2031-01-01' }, /no bars in that range/);
+  await fails({ values: { x: 'close' }, versus: 'NOPE' }, /no symbol NOPE/);
+  await fails({ values: { x: 'close' }, versus: 'FABLE' }, /the chart's own symbol/);
+});
+
+test('assistant analyze: versus another symbol pairs bars by time, and never past the replay', async () => {
+  const { actions, widget } = fakeWidget();
+  // The other symbol: volume 2 × ours + 5, close the mirror image of ours; one bar more than the chart at the end, one
+  // bar missing in the middle.
+  const other = new BarData();
+  const d = widget.chart.data;
+  for (let i = 0; i <= d.length; i++) {
+    if (i === 100) continue;
+    const t = T0 + i * HOUR;
+    const close = i < d.length ? d.close[i] : 0;
+    other.push(t, 1, 1, 1, -close, 2 * (1000 + i) + 5);
+  }
+  const asked = [];
+  widget.feed = {
+    symbols: [{ id: 'FABLE' }, { id: 'MIRROR' }, { id: 'DAILY' }],
+    symbol(id) {
+      return this.symbols.find((s) => s.id === id);
+    },
+    timeframes: (id) => (id === 'DAILY' ? ['1D'] : ['1h']),
+    async history(id, tf) {
+      asked.push([id, tf]);
+      return other;
+    },
+  };
+  const { actions: acts } = { actions: createActions(widget) };
+  const res = await acts.run('analyze', { values: { vol: 'volume', close: 'close' }, versus: 'MIRROR' });
+  assert.ok(!res.isError, textOf(res));
+  const { notes, tables } = analysis(textOf(res));
+  assert.deepEqual(asked, [['MIRROR', '1h']]);
+  assert.match(notes.at(-1), /^# versus MIRROR: the same formulas on its 1h bars, paired with these bars by time$/);
+  assert.deepEqual(tables.at(-1).rows.map((r) => [r.value, r.pairs, r.correlation]), [['vol', '299', '1.000'], ['close', '299', '-1.000']], 'one bar has no partner');
+  assert.match(textOf(await acts.run('analyze', { values: { vol: 'volume' }, versus: 'DAILY' })), /DAILY has no 1h bars; it has 1D/);
+
+  // During a replay the chart's last bar is where it stands: nothing of the other symbol from then on is used.
+  widget.replay = () => ({ time: T0 + 299 * HOUR + 1, playing: false });
+  const cut = analysis(textOf(await acts.run('analyze', { values: { vol: 'volume' }, versus: 'MIRROR' })));
+  assert.match(cut.notes[0], /a replay is on: only the bars it has shown/);
+  assert.match(cut.notes.at(-1), /none from 2026-11-14T20:00:00\+09:00 on, where the replay stands/);
+  assert.equal(cut.tables.at(-1).rows[0].pairs, '298');
+  void actions;
 });
 
 test('assistant panel: Markdown is escaped before it is formatted', () => {

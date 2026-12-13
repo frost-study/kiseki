@@ -98,6 +98,19 @@ indicators.register({
     side: { type: 'select', label: 'Side', default: 'left', options: [['left', 'Left'], ['right', 'Right']] },
     poc: { type: 'select', label: 'POC line', default: 'on', options: [['on', 'Show'], ['off', 'Hide']] },
   },
+  // The profile's outer edge (where its longest row ends) is dragged to make it wider or narrower.
+  handleAt({ x, width }, self) {
+    const { inputs, chart } = self;
+    if (!self.state.profile?.max || !chart) return null;
+    const reach = (width * inputs.width) / 100;
+    const right = inputs.side === 'right';
+    if (Math.abs(x - (right ? width - reach : reach)) > 4) return null;
+    const set = (percent) => {
+      const next = Math.max(5, Math.min(80, Math.round(percent)));
+      if (next !== self.inputs.width) chart.updateIndicator(self, { width: next });
+    };
+    return { cursor: 'ew-resize', move: (px) => set(((right ? width - px : px) / width) * 100), reset: () => set(30) };
+  },
   plots: [
     {
       type: 'custom',

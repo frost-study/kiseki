@@ -3,7 +3,7 @@ import { t } from '../core/i18n.js';
 import { seriesTypes } from '../core/Registry.js';
 import { strokeLine } from '../core/plots.js';
 import { withAlpha } from '../core/theme.js';
-import { BUY_IMBALANCE, SELL_IMBALANCE, findImbalances, niceTicks, rowSpan, stackedImbalances } from '../orderflow/footprint.js';
+import { BUY_IMBALANCE, SELL_IMBALANCE, UNIT_EXPONENTS, autoUnitExponent, findImbalances, formatInUnit, niceTicks, rowSpan, sizeDecimals, stackedImbalances, unitExponent, unitLabel } from '../orderflow/footprint.js';
 import { cellQuantile, computeDepthGrid, heatColors } from '../orderflow/heatmap.js';
 import { CandlestickSeries } from './builtins.js';
 import { Series } from './Series.js';
@@ -31,8 +31,14 @@ function visiblePrices(v) {
 }
 
 const signed = (x) => (x > 0 ? '+' : x < 0 ? '−' : '') + formatCompact(Math.abs(x));
+/** Whether a printed number is nothing but zeros ("0", "0.00"): such a number takes no sign and is printed faint. */
+const isZero = (text) => Number(text) === 0;
 
 /* ───────────── Footprint ───────────── */
+
+/** The book along the right edge of the liquidity heatmap: its width in percent of the plot, by setting or by dragging its edge. */
+export const PROFILE_MIN = 4;
+export const PROFILE_MAX = 60;
 
 const SHADES = 6;
 /** Width a bar needs before its numbers are printed (two numbers for bid × ask, one otherwise). */
@@ -47,10 +53,15 @@ const TEXT_WIDTH = { bidask: 52, delta: 34, volume: 34 };
  * (POC) is outlined, and the bar's delta and volume are written underneath. Zoomed out the rows become shaded cells,
  * and further out (or where there are no trades) the bars are candles.
  *
- * Options: `mode` 'bidask' | 'delta' | 'volume' · `cells` 'delta' (shaded by the side that traded more) | 'volume' | 'none'
- * · `ratio` diagonal imbalance ratio (3 = 300 %) · `minImbalance` least volume an imbalance needs · `stacked` rows in a
- * row that make a stack (3) · `rowTicks` ticks per row (0: chosen from the zoom) · `summary` delta and volume under bars
- * · `poc` outline the POC.
+ * Every number on screen is printed in one unit and one size of type, so that a glance compares them: `unit` is
+ * 'auto' (the unit in which the largest number fits the bars: four digits, fewer in narrow bars), a power of ten from
+ * 0.001 to 1,000,000 (4,086 in tens is 409, and the legend says ×10), or 'compact' (each number in its own unit:
+ * 4086 next to 40.8K).
+ *
+ * Options: `mode` 'bidask' | 'delta' | 'volume' · `unit` 'auto' | a power of ten | 'compact' · `cells` 'delta' (shaded
+ * by the side that traded more) | 'volume' | 'none' · `ratio` diagonal imbalance ratio (3 = 300 %) · `minImbalance`
+ * least volume an imbalance needs · `stacked` rows in a row that make a stack (3) · `rowTicks` ticks per row (0: chosen
+ * from the zoom) · `summary` delta and volume under bars · `poc` outline the POC.
  */
 export class FootprintSeries extends CandlestickSeries {
   static id = 'footprint';
@@ -59,13 +70,31 @@ export class FootprintSeries extends CandlestickSeries {
   static orderflow = true;
   /** Bars may be up to 160 px wide, room for two numbers a row. */
   static maxSpacing = 160;
-  static defaults = { hollow: false, mode: 'bidask', cells: 'delta', ratio: 3, minImbalance: 0, stacked: 3, rowTicks: 0, summary: true, poc: true };
+  static defaults = { hollow: false, mode: 'bidask', unit: 'auto', cells: 'delta', ratio: 3, minImbalance: 0, stacked: 3, rowTicks: 0, summary: true, poc: true };
+  static settings = {
+    mode: { type: 'select', label: 'Rows show', options: [['bidask', 'Bid × ask'], ['delta', 'Delta'], ['volume', 'Volume']] },
+    unit: {
+      type: 'select',
+      label: 'Unit of the numbers',
+      options: [['auto', 'Automatic'], ...UNIT_EXPONENTS.map((e) => [String(10 ** e), (10 ** e).toLocaleString('en-US', { maximumFractionDigits: 3 })]), ['compact', 'Each its own (4086, 40.8K)']],
+    },
+    cells: { type: 'select', label: 'Cells shaded', options: [['delta', 'By delta'], ['volume', 'By volume'], ['none', 'Not shaded']] },
+    rowTicks: { type: 'int', label: 'Ticks per row (0: from the zoom)', min: 0, max: 10000 },
+    ratio: { type: 'float', label: 'Imbalance ratio', min: 1.1, max: 100, step: 0.1 },
+    minImbalance: { type: 'float', label: 'Least volume of an imbalance', min: 0 },
+    stacked: { type: 'int', label: 'Rows that make a stack', min: 2, max: 20 },
+    summary: { type: 'bool', label: 'Delta and volume under the bars' },
+    poc: { type: 'bool', label: 'Outline the row with the most volume' },
+  };
 
   /** Ticks per row used in the last frame (0 when the bars were drawn as candles). */
   rowTicks = 0;
+  /** Power of ten of the unit the numbers were printed in in the last frame (null: no numbers, or 'compact'). */
+  unitExponent = null;
 
   draw(v) {
     this.rowTicks = 0;
+    this.unitExponent = null;
     const flow = this.chart?.orderflow;
     const o = this.options;
     if (!flow?.hasTrades || v.b < v.a || v.bs < 5 || this.data.aliased) return super.draw(v);
@@ -144,7 +173,7 @@ export class FootprintSeries extends CandlestickSeries {
     ctx.fill(candle[1]);
 
     for (const bar of layout) this.#marks(v, bar, textual);
-    if (textual) for (const bar of layout) this.#numbers(v, bar);
+    if (textual) this.#numbers(v, layout);
   }
 
   /** POC outline, stacked imbalances along the right edge, unfinished auctions. */
@@ -182,68 +211,129 @@ export class FootprintSeries extends CandlestickSeries {
     ctx.setLineDash([]);
   }
 
-  #numbers(v, { fp, X, cx, cw, rows }) {
-    const { ctx, theme } = v;
+  /** The unit of this frame's numbers as a power of ten (null: each number in its own, 'compact'). */
+  #unitOf(v, layout, room) {
     const o = this.options;
-    const rowPx = rows.length ? Math.min(...rows.map((r) => r[1])) + 1 : 0;
-    const flags = findImbalances(fp.bid, fp.ask, { ratio: o.ratio, min: o.minImbalance });
-    const mid = cx + cw / 2;
-    const texts = [];
-    for (let r = 0; r < fp.rows; r++) {
-      texts.push(o.mode === 'bidask' ? [formatCompact(fp.bid[r]), formatCompact(fp.ask[r])] : [o.mode === 'delta' ? signed(fp.ask[r] - fp.bid[r]) : formatCompact(fp.bid[r] + fp.ask[r])]);
-    }
-    // The largest size (11 px down to 8 px) at which every number fits; none fits: the bar stays as shaded cells.
-    let fs = 0;
-    for (let size = Math.min(11, rowPx - 4); size >= 8 && !fs; size--) {
-      ctx.font = `600 ${size}px ${theme.mono}`;
-      const room = o.mode === 'bidask' ? cw / 2 - 5 : cw - 6;
-      if (texts.every((parts) => parts.every((s) => ctx.measureText(s).width <= room))) fs = size;
-    }
-    ctx.textBaseline = 'middle';
-    const regular = `${fs}px ${theme.mono}`;
-    const bold = `600 ${fs}px ${theme.mono}`;
-    for (let r = 0; fs && r < fp.rows; r++) {
-      const [top, h] = rows[r];
-      const Y = top + h / 2 + 0.5;
-      if (o.mode === 'bidask') {
-        const sellWins = (flags[r] & SELL_IMBALANCE) !== 0;
-        const buyWins = (flags[r] & BUY_IMBALANCE) !== 0;
-        ctx.textAlign = 'right';
-        ctx.font = sellWins ? bold : regular;
-        ctx.fillStyle = sellWins ? theme.down : fp.bid[r] > 0 ? theme.text : theme.textFaint;
-        ctx.fillText(texts[r][0], mid - 4, Y);
-        ctx.textAlign = 'left';
-        ctx.font = buyWins ? bold : regular;
-        ctx.fillStyle = buyWins ? theme.up : fp.ask[r] > 0 ? theme.text : theme.textFaint;
-        ctx.fillText(texts[r][1], mid + 4, Y);
-        ctx.textAlign = 'center';
-        ctx.font = regular;
-        ctx.fillStyle = theme.textFaint;
-        ctx.fillText('×', mid, Y);
-      } else {
-        const d = fp.ask[r] - fp.bid[r];
-        ctx.textAlign = 'center';
-        ctx.font = regular;
-        ctx.fillStyle = o.mode === 'delta' ? (d > 0 ? theme.up : d < 0 ? theme.down : theme.textMuted) : theme.text;
-        ctx.fillText(texts[r][0], mid, Y);
+    if (o.unit === 'compact') return null;
+    const fixed = unitExponent(o.unit);
+    if (fixed !== null) return fixed;
+    let max = 0;
+    const sizes = [];
+    for (const { fp } of layout) {
+      for (let r = 0; r < fp.rows; r++) {
+        const bid = fp.bid[r];
+        const ask = fp.ask[r];
+        max = Math.max(max, o.mode === 'bidask' ? Math.max(bid, ask) : o.mode === 'delta' ? Math.abs(ask - bid) : bid + ask);
+        sizes.push(bid, ask);
       }
     }
-    if (!o.summary) return;
-    const bottom = rows[0][0] + rows[0][1];
-    if (bottom + 26 > v.height) return;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.font = `10px ${theme.mono}`;
-    ctx.fillStyle = fp.delta > 0 ? theme.up : fp.delta < 0 ? theme.down : theme.textMuted;
-    ctx.fillText(`Δ ${signed(fp.delta)}`, X, bottom + 5);
-    ctx.fillStyle = theme.textMuted;
-    ctx.fillText(formatCompact(fp.volume), X, bottom + 17);
+    // As many digits as the bars have room for at a size that reads well (a delta leaves room for its sign).
+    v.ctx.font = `600 9px ${v.theme.mono}`;
+    const chars = Math.floor(room / v.ctx.measureText('0').width) - (o.mode === 'delta' ? 1 : 0);
+    return autoUnitExponent(max, Math.min(4, Math.max(2, chars)), sizeDecimals(sizes));
+  }
+
+  /** The numbers of every bar on screen: one unit and one size of type for all of them. */
+  #numbers(v, layout) {
+    const { ctx, theme } = v;
+    const o = this.options;
+    const pair = o.mode === 'bidask';
+    let cw = Infinity;
+    let rowPx = Infinity;
+    for (const bar of layout) {
+      cw = Math.min(cw, bar.cw);
+      for (const row of bar.rows) rowPx = Math.min(rowPx, row[1] + 1);
+    }
+    const room = pair ? cw / 2 - 5 : cw - 6;
+    const exponent = this.#unitOf(v, layout, room);
+    this.unitExponent = exponent;
+    const plain = exponent === null ? (x) => formatCompact(Math.abs(x)) : (x) => formatInUnit(x, exponent);
+    const withSign = (x) => {
+      const text = plain(x);
+      return isZero(text) ? text : (x > 0 ? '+' : '−') + text;
+    };
+
+    // What each row prints, and the longest of them: the type is monospaced, so the longest decides what fits.
+    let longest = '';
+    for (const bar of layout) {
+      const { fp } = bar;
+      bar.texts = [];
+      bar.longest = '';
+      for (let r = 0; r < fp.rows; r++) {
+        const parts = pair ? [plain(fp.bid[r]), plain(fp.ask[r])] : [o.mode === 'delta' ? withSign(fp.ask[r] - fp.bid[r]) : plain(fp.bid[r] + fp.ask[r])];
+        for (const part of parts) if (part.length > bar.longest.length) bar.longest = part;
+        bar.texts.push(parts);
+      }
+      if (bar.longest.length > longest.length) longest = bar.longest;
+    }
+    // The largest size (11 px down to 8 px) at which every number of every bar fits. Where even the smallest does
+    // not fit them all (a unit too fine for bars this narrow), the bars it fits print at it and the others stay
+    // shaded cells.
+    let fs = 0;
+    const most = Math.min(11, rowPx - 4);
+    for (let size = most; size >= 8 && !fs; size--) {
+      ctx.font = `600 ${size}px ${theme.mono}`;
+      if (ctx.measureText(longest).width <= room) fs = size;
+    }
+    if (!fs && most >= 8) {
+      fs = 8;
+      ctx.font = `600 8px ${theme.mono}`;
+      for (const bar of layout) bar.shaded = ctx.measureText(bar.longest).width > room;
+    }
+    if (!fs) return;
+
+    const regular = `${fs}px ${theme.mono}`;
+    const bold = `600 ${fs}px ${theme.mono}`;
+    for (const { fp, X, cx, cw: width, rows, texts, shaded } of layout) {
+      if (shaded) continue;
+      const flags = findImbalances(fp.bid, fp.ask, { ratio: o.ratio, min: o.minImbalance });
+      const mid = cx + width / 2;
+      ctx.textBaseline = 'middle';
+      for (let r = 0; r < fp.rows; r++) {
+        const [top, h] = rows[r];
+        const Y = top + h / 2 + 0.5;
+        if (pair) {
+          const sellWins = (flags[r] & SELL_IMBALANCE) !== 0;
+          const buyWins = (flags[r] & BUY_IMBALANCE) !== 0;
+          ctx.textAlign = 'right';
+          ctx.font = sellWins ? bold : regular;
+          ctx.fillStyle = sellWins ? theme.down : isZero(texts[r][0]) ? theme.textFaint : theme.text;
+          ctx.fillText(texts[r][0], mid - 4, Y);
+          ctx.textAlign = 'left';
+          ctx.font = buyWins ? bold : regular;
+          ctx.fillStyle = buyWins ? theme.up : isZero(texts[r][1]) ? theme.textFaint : theme.text;
+          ctx.fillText(texts[r][1], mid + 4, Y);
+          ctx.textAlign = 'center';
+          ctx.font = regular;
+          ctx.fillStyle = theme.textFaint;
+          ctx.fillText('×', mid, Y);
+        } else {
+          const d = fp.ask[r] - fp.bid[r];
+          ctx.textAlign = 'center';
+          ctx.font = regular;
+          ctx.fillStyle = isZero(texts[r][0]) ? theme.textFaint : o.mode === 'delta' ? (d > 0 ? theme.up : theme.down) : theme.text;
+          ctx.fillText(texts[r][0], mid, Y);
+        }
+      }
+      if (!o.summary) continue;
+      const bottom = rows[0][0] + rows[0][1];
+      if (bottom + 26 > v.height) continue;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.font = `10px ${theme.mono}`;
+      ctx.fillStyle = fp.delta > 0 ? theme.up : fp.delta < 0 ? theme.down : theme.textMuted;
+      ctx.fillText(`Δ ${withSign(fp.delta)}`, X, bottom + 5);
+      ctx.fillStyle = theme.textMuted;
+      ctx.fillText(plain(fp.volume), X, bottom + 17);
+    }
   }
 
   legend(i, theme) {
     const out = super.legend(i, theme);
     const s = this.chart?.orderflow?.hasTrades && !this.data.aliased ? this.chart.orderflow.summary(i) : null;
     if (s) out.push({ k: 'Δ', v: signed(s.delta), color: s.delta >= 0 ? theme.up : theme.down }, { k: t('Vol'), v: formatCompact(s.volume), color: theme.textMuted });
+    // Numbers counted in tens or thousands say so here; the numbers themselves are bare.
+    if (this.unitExponent > 0) out.push({ k: t('Unit'), v: unitLabel(this.unitExponent), color: theme.textMuted });
     return out;
   }
 }
@@ -284,14 +374,40 @@ export class LiquiditySeries extends Series {
     profileWidth: 14,
     width: 1.5,
   };
+  static settings = {
+    palette: { type: 'select', label: 'Colors', options: [['thermal', 'Thermal'], ['ink', 'Ink']] },
+    ceiling: { type: 'float', label: 'Brightest at (percentile of the cells)', min: 50, max: 100, step: 0.5 },
+    curve: { type: 'select', label: 'Brightness', options: [['linear', 'In proportion'], ['sqrt', 'Small sizes brought out']] },
+    bubbles: { type: 'bool', label: 'Trades as bubbles' },
+    profile: { type: 'bool', label: 'The book now, along the right edge' },
+    profileWidth: { type: 'float', label: 'Width of the book (% of the chart)', min: PROFILE_MIN, max: PROFILE_MAX, step: 1 },
+  };
 
   /** The grid drawn in the last frame (see computeDepthGrid), or null. */
   grid = null;
   #colors = null;
   #colorsFor = '';
 
+  /** Whether the book along the right edge was drawn in the last frame. */
+  #profileDrawn = false;
+
+  /** The book's edge (where its longest row ends) is dragged to make it wider or narrower; a double click puts the default back. */
+  handleAt(x, y, { width }) {
+    const o = this.options;
+    if (!o.profile || !this.#profileDrawn || !this.chart) return null;
+    if (Math.abs(x - (width - (width * o.profileWidth) / 100)) > 4) return null;
+    const set = (percent) => {
+      const next = Math.max(PROFILE_MIN, Math.min(PROFILE_MAX, Math.round(percent * 2) / 2));
+      if (next === this.options.profileWidth) return;
+      this.chart.setSeriesOptions({ profileWidth: next });
+      this.chart.emit('series:options', { profileWidth: next });
+    };
+    return { cursor: 'ew-resize', move: (px) => set(((width - px) / width) * 100), reset: () => set(LiquiditySeries.defaults.profileWidth) };
+  }
+
   drawBack(v) {
     this.grid = null;
+    this.#profileDrawn = false;
     const flow = this.chart?.orderflow;
     const book = flow?.book;
     if (!book?.length || v.b < v.a) return;
@@ -491,6 +607,10 @@ export class LiquiditySeries extends Series {
       ctx.fillStyle = withAlpha(color, 0.55);
       ctx.fill();
     }
+    // A hairline where the book ends: the edge that is dragged to resize it.
+    ctx.fillStyle = withAlpha(theme.text, 0.14);
+    ctx.fillRect(Math.round(v.width - full), 0, 1, v.height);
+    this.#profileDrawn = true;
   }
 
   legend(i, theme) {

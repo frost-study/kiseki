@@ -174,7 +174,8 @@ The same list stays right on every timeframe, and price lines for a stop, a targ
 Give the chart trades with their side and snapshots of the order book, and two more chart types open up. The **footprint**
 splits every bar into its prices, bid × ask, with diagonal imbalances in bold, stacked ones marked, the POC outlined and the
 delta underneath. The **liquidity heatmap** shows where orders rested over time, with the best bid and ask and the trades
-as bubbles on top. Both stay exact in a replay: nothing from after the cursor shows.
+as bubbles on top. Every footprint number is printed in one unit, chosen to fit (`Unit ×100` in the legend), and the chart
+type has a settings dialog. Both stay exact in a replay: nothing from after the cursor shows.
 
 ### Ask Claude, and watch it work the chart
 
@@ -205,7 +206,8 @@ plan or with an API key, and it has no tools but the chart's. See [Asking Claude
 - **Time zones**: any IANA zone, summer time included, with daily and longer bars cut by that zone's calendar
 - **History on demand**: older bars are loaded as the view nears the first one
 - **Figures** for what is not a time series: sparklines, plots composed from marks, donuts, treemaps
-- Multiple panes, log and percent scales, light and dark themes, three candle color schemes, CSV import by drag and drop,
+- Multiple panes, resized by dragging (so are the strategy tester, the Claude panel, a volume profile and the order book,
+  and the heights are saved), log and percent scales, light and dark themes, three candle color schemes, CSV import by drag and drop,
   image export, automatic saving of settings and drawings
 - **Type definitions** for the whole public API, and an **English and Japanese** UI
 - **Claude** beside the chart in the local demo, working it on request

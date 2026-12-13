@@ -892,7 +892,7 @@ export class Chart extends EventEmitter {
     this.#liveBtn.style.top = `${last.y + last.h - 40}px`;
   }
 
-  /** Move a pane border (lower the top edge of pane `index` by dy). */
+  /** Move a pane border (lower the top edge of pane `index` by dy). The heights are part of serialize(). */
   resizePanes(index, dy) {
     const above = this.panes[index - 1];
     const below = this.panes[index];
@@ -900,9 +900,34 @@ export class Chart extends EventEmitter {
     const perPx = (above.weight + below.weight) / (above.rect.h + below.rect.h);
     const min = 48 * perPx;
     const d = Math.max(min - above.weight, Math.min(below.weight - min, dy * perPx));
+    if (!d) return;
     above.weight += d;
     below.weight -= d;
     this.invalidate('layout');
+    this.emit('panes', this.panes);
+  }
+
+  /** Every pane back to the height it had when it was added. */
+  resetPanes() {
+    this.panes.forEach((pane, i) => (pane.weight = i ? SUB_PANE_WEIGHT : 1));
+    this.invalidate('layout');
+    this.emit('panes', this.panes);
+  }
+
+  /**
+   * What can be dragged at a point of a pane besides the chart itself: something one of its items offers (the edge of a
+   * heatmap's book, of a volume profile). Items answer `handleAt(x, y, { width, height })` with null or
+   * `{ cursor, move(x, y), reset?() }`; coordinates are the pane's, in CSS px.
+   */
+  handleAt(pane, x, y) {
+    const size = { width: pane.rect.w, height: pane.rect.h };
+    for (let i = pane.items.length - 1; i >= 0; i--) {
+      const item = pane.items[i];
+      if (item.visible === false || typeof item.handleAt !== 'function') continue;
+      const handle = item.handleAt(x, y, size);
+      if (handle) return handle;
+    }
+    return null;
   }
 
   #view(ctx, pane, item) {
@@ -1255,7 +1280,10 @@ export class Chart extends EventEmitter {
     return {
       type: this.type,
       scaleMode: this.scaleMode,
-      indicators: this.indicators.filter((i) => !i.def.transient).map((i) => i.serialize()),
+      // An indicator with a pane of its own is saved with the pane's height, as a share of the main pane's.
+      indicators: this.indicators
+        .filter((i) => !i.def.transient)
+        .map((i) => (i.pane && i.pane !== this.panes[0] ? { ...i.serialize(), height: Math.round((i.pane.weight / this.panes[0].weight) * 1e4) / 1e4 } : i.serialize())),
       drawings: this.drawings.serialize(),
     };
   }
@@ -1264,6 +1292,7 @@ export class Chart extends EventEmitter {
   restore(state) {
     if (!state) return;
     for (const ind of [...this.indicators]) this.removeIndicator(ind);
+    this.panes[0].weight = 1;
     if (state.type) this.setType(state.type);
     if (state.scaleMode) this.setScaleMode(state.scaleMode);
     for (const s of state.indicators ?? []) {
@@ -1275,7 +1304,9 @@ export class Chart extends EventEmitter {
         continue; // saved inputs the definition no longer accepts (a formula from an older version)
       }
       if (s.visible === false) this.setIndicatorVisible(ind, false);
+      if (s.height > 0 && Number.isFinite(s.height) && ind.pane !== this.panes[0]) ind.pane.weight = Math.max(0.02, Math.min(50, s.height));
     }
+    this.invalidate('layout');
     if (state.drawings) this.drawings.restore(state.drawings);
   }
 
