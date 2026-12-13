@@ -29,7 +29,9 @@ import { EventEmitter } from '../core/EventEmitter.js';
  *                    its size and side. They are cleared when the position becomes flat or reverses, and left in
  *                    place when a position opens, so they can be set together with the entry. When both lie
  *                    within the rest of a bar and the path cannot tell which came first, the stop is assumed to
- *                    have been hit first (the conservative reading), whatever the path says.
+ *                    have been hit first (the conservative reading), whatever the path says; an order that the
+ *                    path reaches before either of them still fills first. A level the position opened beyond
+ *                    (the entry gapped past it) triggers at once, at the price there is.
  *   Attached levels  An order can carry its own stop and target (`attach`), as distances from the price it fills
  *                    at. They are set the moment the order opens or reverses a position, and stand from that
  *                    fill on: the rest of the bar the entry filled in can already hit them. That is not a look
@@ -68,6 +70,15 @@ export const ORDER_REASONS = {
   reduceGone: 'Reduce-only, but no position was left to reduce',
   shortGone: 'Short selling is off and nothing was left to sell',
 };
+
+/** Where on the way from `cur` to `to` a working order triggers (NaN: this leg does not reach it). */
+function triggerOn(order, cur, to, up) {
+  const buy = order.side === 'buy';
+  const L = order.price;
+  if (order.type === 'market') return cur;
+  if (order.type === 'limit') return (buy ? !up && L >= to : up && L <= to) ? (buy ? Math.min(cur, L) : Math.max(cur, L)) : NaN;
+  return (buy ? up && L <= to : !up && L >= to) ? (buy ? Math.max(cur, L) : Math.min(cur, L)) : NaN;
+}
 
 /** Quantities closer than this fraction are the same (float sums of fractional lots). */
 const QTY_EPS = 1e-9;
@@ -121,6 +132,8 @@ export class Broker extends EventEmitter {
   #stopSince = 0;
   #target = null;
   #targetSince = 0;
+  /** The price event in which the position was opened (or reversed). */
+  #openedAt = 0;
   /** Open lots, oldest first, all on the side of the position: { side: 1 | -1, qty, price, time, cost, tag, lo, hi }. */
   #lots = [];
   /** Closed trade records, in the order they closed. */
@@ -146,6 +159,7 @@ export class Broker extends EventEmitter {
     this.#stopSince = 0;
     this.#target = null;
     this.#targetSince = 0;
+    this.#openedAt = 0;
     this.#lots = [];
     this.#closed = [];
     this.#fills = [];
@@ -431,7 +445,10 @@ export class Broker extends EventEmitter {
     if (this.#stop !== null && this.#stopSince < clock && (long ? p <= this.#stop : p >= this.#stop)) {
       this.#protect('protective stop', this.#round(long ? p - slip : p + slip, long ? -1 : 1));
     } else if (this.#target !== null && this.#targetSince < clock && (long ? p >= this.#target : p <= this.#target)) {
-      this.#protect('target', this.#round(tick && this.#targetSince < clock - 1 ? this.#target : p, long ? 1 : -1));
+      // A target that rested while the position was open fills at its own price. One the position opened beyond
+      // (the entry gapped past it in this very event) gets the price there is, like a limit placed through the market.
+      const resting = tick && this.#targetSince < clock - 1 && this.#openedAt < clock;
+      this.#protect('target', this.#round(resting ? this.#target : p, long ? 1 : -1));
     }
   }
 
@@ -455,7 +472,9 @@ export class Broker extends EventEmitter {
         const low = Math.min(cur, to, lo);
         const high = Math.max(cur, to, hi);
         const both = q > 0 ? s < cur && t > cur && low <= s && high >= t : s > cur && t < cur && high >= s && low <= t;
-        if (both) {
+        // An order that this leg reaches before either level is not part of the question: it fills first, below.
+        const edge = up ? Math.min(q > 0 ? t : s, to) : Math.max(q > 0 ? s : t, to);
+        if (both && !this.#orderBefore(cur, to, up, edge)) {
           this.#last = s;
           this.#mark(s);
           this.#protect('protective stop', this.#round(q > 0 ? s - slip : s + slip, q > 0 ? -1 : 1));
@@ -478,23 +497,19 @@ export class Broker extends EventEmitter {
       };
       if (stopOn) {
         const s = this.#stop;
-        if (q > 0 ? !up && s >= to : up && s <= to) consider(1, -1, q > 0 ? Math.min(cur, s) : Math.max(cur, s));
+        // On a leg towards it, or already through the price (the entry filled beyond it): then it triggers where the price is.
+        if (q > 0 ? s >= cur || (!up && s >= to) : s <= cur || (up && s <= to)) consider(1, -1, q > 0 ? Math.min(cur, s) : Math.max(cur, s));
       }
       if (targetOn) {
         const t = this.#target;
-        if (q > 0 ? up && t <= to : !up && t >= to) consider(2, -1, q > 0 ? Math.max(cur, t) : Math.min(cur, t));
+        if (q > 0 ? t <= cur || (up && t <= to) : t >= cur || (!up && t >= to)) consider(2, -1, q > 0 ? Math.max(cur, t) : Math.min(cur, t));
       }
       const working = this.#working;
       for (let k = 0; k < working.length; k++) {
         const w = working[k];
         if (w.since >= clock) continue;
-        const o = w.order;
-        const buy = o.side === 'buy';
-        const L = o.price;
-        if (o.type === 'market') consider(3, k, cur);
-        else if (o.type === 'limit') {
-          if (buy ? !up && L >= to : up && L <= to) consider(3, k, buy ? Math.min(cur, L) : Math.max(cur, L));
-        } else if (buy ? up && L <= to : !up && L >= to) consider(3, k, buy ? Math.max(cur, L) : Math.min(cur, L));
+        const x = triggerOn(w.order, cur, to, up);
+        if (x === x) consider(3, k, x);
       }
       if (!best) {
         this.#last = to;
@@ -516,6 +531,18 @@ export class Broker extends EventEmitter {
         this.#execute(bestK, price, o.type);
       }
     }
+  }
+
+  /** Whether a working order triggers on the way from `cur` towards `to` before the price gets to `edge`. */
+  #orderBefore(cur, to, up, edge) {
+    const clock = this.#clock;
+    const reach = Math.abs(edge - cur);
+    for (const w of this.#working) {
+      if (w.since >= clock) continue;
+      const x = triggerOn(w.order, cur, to, up);
+      if (x === x && Math.abs(x - cur) < reach) return true;
+    }
+    return false;
   }
 
   /** Round a fill price to the tick size: 0 to the nearest, 1 up, −1 down. */
@@ -605,6 +632,7 @@ export class Broker extends EventEmitter {
       this.#stop = null;
       this.#target = null;
     }
+    if (after !== 0 && after !== before) this.#openedAt = this.#clock;
     // The order's own stop and target, when it opened this position: they stand for the rest of this price event.
     if (order?.attach && after === dir && before !== after) {
       const base = this.#position.avgPrice;
@@ -654,6 +682,7 @@ export class Broker extends EventEmitter {
       stopSince: this.#stopSince,
       target: this.#target,
       targetSince: this.#targetSince,
+      openedAt: this.#openedAt,
       lots: this.#lots,
       closed: this.#closed,
       fills: this.#fills,
@@ -679,6 +708,7 @@ export class Broker extends EventEmitter {
     this.#stopSince = s.stopSince;
     this.#target = s.target;
     this.#targetSince = s.targetSince;
+    this.#openedAt = s.openedAt ?? 0;
     this.#lots = s.lots;
     this.#closed = s.closed;
     this.#fills = s.fills;

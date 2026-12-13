@@ -25,11 +25,37 @@ import { summarize } from './stats.js';
  * that had happened when it was taken. Moving forward feeds the new rows to the broker. Moving back drops the
  * later actions and rebuilds the broker from where the session began, which costs the rows in between.
  *
+ * A session can move to another replay of the same market (`attach`: the timeframe changed). When that replay has
+ * other rows, an action goes after every row that had been seen when it was taken: seeing a daily bar is seeing
+ * all of its hours, so on hourly rows the order waits for the next day's first hour. What was done after the
+ * moment the new replay stands at is dropped, as on a step back.
+ *
  * The equity curve of the report is path-free too: one point at the end of every stretch of `grid` ms (the
  * length of a bar when the session began) that has rows, whatever steps the replay took to get past it.
  *
  * It has no clock and touches no DOM; the chart widget's practice bar drives one (src/widgets/paper.js).
  */
+/** Whether two replays play the same rows (the sources may be copies: a feed hands out new arrays every time). */
+function sameRows(a, b) {
+  return (
+    a.length === b.length &&
+    a.every((source, k) => {
+      const other = b[k];
+      const n = source.length;
+      return source === other || (n === other.length && (n === 0 || (source.time[0] === other.time[0] && source.time[n >> 1] === other.time[n >> 1] && source.time[n - 1] === other.time[n - 1])));
+    })
+  );
+}
+
+/**
+ * Where something done at `mark` belongs among another replay's rows: after every row that had been seen. The rows
+ * before the old next row had all happened (a coarse row stands for everything up to the next one); when the old
+ * next row shared its time with the last one seen, the rows at that time count as seen, so nothing moves earlier.
+ */
+function placeIn(replay, { time, horizon }) {
+  return horizon > time || time !== time ? replay.lowerBound(horizon) : replay.positionAt(time);
+}
+
 export class Practice {
   /**
    * @param {import('../replay/Replay.js').Replay} replay
@@ -42,12 +68,15 @@ export class Practice {
   }
 
   #replay;
-  /** What was done: { time, pos, kind: 'order' | 'stop' | 'target' | 'cancel', value }, oldest first. */
+  /**
+   * What was done: { time, horizon, pos, kind: 'order' | 'stop' | 'target' | 'cancel', value }, oldest first.
+   * `pos` rows had happened; `time` is the last of them and `horizon` the first still to come.
+   */
   #log = [];
   /** Source rows the broker has seen (-1: not in step with the replay yet). */
   #fed = -1;
-  /** Where the session began: the broker has seen the rows from just before it. */
-  #origin = -1;
+  /** Where the session began, as an action is placed ({ time, horizon, pos }): the broker has seen the rows from just before it. */
+  #origin = null;
   /** The equity at the end of every stretch of #grid ms, and the stretch the broker is in. */
   #grid;
   #curve = { time: [], value: [] };
@@ -68,15 +97,21 @@ export class Practice {
    * new replay to the moment first: what was done is taken to have been done by then.
    */
   attach(replay) {
-    const before = this.#replay.sources;
+    const same = sameRows(this.#replay.sources, replay.sources);
     this.#replay = replay;
     const now = replay.position;
-    // The same rows (only the bars are cut differently): every action stays on its row. Other rows: each action
-    // goes after the rows up to its time. Either way, everything in the log was done before now.
-    const same = before.length === replay.sources.length && before.every((source, k) => source === replay.sources[k]);
-    for (const action of this.#log) action.pos = Math.min(same ? action.pos : replay.positionAt(action.time), now);
-    if (this.#origin >= 0) this.#origin = Math.min(this.#origin, now, this.#log.length ? this.#log[0].pos : now);
+    // The same rows (only the bars are cut differently): everything stays on its row. Other rows: each action goes
+    // after every row it had seen. What then lies after now was done later than the moment the replay stands at.
+    if (!same) for (const mark of this.#origin ? [this.#origin, ...this.#log] : this.#log) mark.pos = placeIn(replay, mark);
+    this.#log = this.#log.filter((action) => action.pos <= now);
+    if (this.#origin) this.#origin.pos = Math.min(this.#origin.pos, now, this.#log.length ? this.#log[0].pos : now);
     this.#fed = -1;
+  }
+
+  /** The moment the replay stands at, as an action or the session's start is placed. */
+  #mark() {
+    const replay = this.#replay;
+    return { time: replay.time, horizon: replay.horizon, pos: replay.position };
   }
 
   /** Let the broker see the rows [p0, p1), noting the equity whenever a stretch of the grid ends. */
@@ -112,13 +147,14 @@ export class Practice {
   /** The account from nothing, by the log. `undo`: the replay moved back, so what was done from `position` on is dropped. */
   #rebuild(position, undo) {
     const broker = this.broker;
-    if (undo) this.#log = this.#log.filter((a) => a.pos < position);
-    this.#origin = this.#origin < 0 ? position : Math.min(this.#origin, position);
+    // Nothing done after this moment stays, so the broker never sees a row the replay has not let happen.
+    this.#log = this.#log.filter((a) => (undo ? a.pos < position : a.pos <= position));
+    if (!this.#origin || position < this.#origin.pos) this.#origin = this.#mark();
     broker.reset();
     this.#curve = { time: [], value: [] };
     this.#bucket = NaN;
     // One row from before the session, so the account knows the price it starts at.
-    let at = Math.max(0, this.#origin - 1);
+    let at = Math.max(0, this.#origin.pos - 1);
     for (const action of this.#log) {
       this.#feed(at, action.pos);
       at = Math.max(at, action.pos);
@@ -148,7 +184,7 @@ export class Practice {
 
   #act(kind, value) {
     this.sync();
-    const action = { time: this.#replay.time, pos: this.#replay.position, kind, value };
+    const action = { ...this.#mark(), kind, value };
     this.#log.push(action);
     this.#apply(action);
   }

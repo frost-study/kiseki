@@ -457,8 +457,9 @@ A formula is text that may come from anywhere: a saved layout, a link, another p
 - **It is never run as code.** The text is tokenized and parsed by hand into a graph of typed nodes; there is no `eval`
   and no `new Function`, and names are looked up in a table of the language's own, so nothing in the page can be named.
 - **It is bounded.** At most 4000 characters, 400 nodes, 16 outputs, 64 levels of nesting, and windows and look-backs
-  of 5000 bars. Each node is one loop over the bars with a fixed cost per bar, so the worst formula still costs a
-  known amount.
+  of 5000 bars. What it will cost is known before it runs, and limited too: a formula may hold 64 series in memory
+  (every step is an array as long as the data), and its windows may add up to 10,000 bars, which is the most that one
+  bar can cost to compute. A formula over a limit does not compile, and says which.
 - **It cannot look ahead.** Every node reads rows up to its own and no further. The tests compile random formulas over
   the whole grammar and check that appending bars never changes an earlier result, and that updating bar by bar (the
   forming bar changing several times) equals computing everything at once, exactly.
@@ -505,7 +506,7 @@ before the order existed. It can be used alone (`broker.submit(order)`, `onPrice
 |---|---|
 | On ticks | A market order fills at the next price, plus slippage against you. A resting limit fills at its own price when a price at or beyond it prints; a stop fills at the price that triggered it, plus slippage. |
 | On bars | A bar is walked open → the extreme nearer the open → the other extreme → close. The open is a jump, so gaps count: a stop gapped through fills at the open (worse than its price), a limit at the open (better). Orders inside a leg fill at their own price. |
-| Stop and target | `setStop(price)` / `setTarget(price)` protect the whole position and are cleared when it closes or reverses. When both lie within what is left of a bar and the path cannot tell which came first, the stop is taken to have been hit first. |
+| Stop and target | `setStop(price)` / `setTarget(price)` protect the whole position and are cleared when it closes or reverses. When both lie within what is left of a bar and the path cannot tell which came first, the stop is taken to have been hit first (an order that the path reaches before either still fills first). A level the position opened beyond, because the entry gapped past it, triggers at once at the price there is. |
 | Attached levels | An order can carry its own stop and target, as distances from the price it fills at: `attach: { stop: { percent: 2 }, target: { distance: 150 } }`. They stand from the fill on, so the rest of the bar the entry filled in can already hit them. |
 | One position | Buys and sells net against each other; a fill larger than the position reverses it. Round trips are matched first in, first out. |
 | Costs | `commission` × value + `fee`, per fill. A trade's `pnl` is net of the costs of both its legs. |
@@ -635,6 +636,9 @@ practice.broker.position;  practice.report();   // { trades, equity, stats }
 - **Path-free.** The account at a moment depends only on what was done before it. Stepping the replay back takes back
   what was done from that moment on, which is how a decision is tried again; reaching a moment by playing, seeking or
   stepping back and forth leaves the same account. The tests walk a random path and compare.
+- **Another timeframe.** `practice.attach(otherReplay)` carries the session to another replay of the same market, once
+  that replay stands at the moment. When its rows are other rows, an order goes after every row it had seen: a daily bar
+  that was complete is all of its hours, so on hourly rows the order waits for the next day's first hour.
 
 ## Figures
 

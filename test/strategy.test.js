@@ -10,6 +10,7 @@ import { compileFormula } from '../src/formula/Formula.js';
 import { Indicator } from '../src/indicators/Indicator.js';
 import { formulaDefinition } from '../src/indicators/formula.js';
 import '../src/indicators/equity.js';
+import { resample, timeframeById } from '../src/data/timeframes.js';
 import { Replay } from '../src/replay/Replay.js';
 import { roundQuantity } from '../src/widgets/paper.js';
 import { rulesFrom, testerConfig } from '../src/widgets/tester.js';
@@ -341,6 +342,99 @@ test('practice: the account at a moment is the same by any path there (played, s
   wandering.attach(other);
   assert.equal(wandering.sync(), true);
   assert.deepEqual(wandering.broker.fills, straight.broker.fills);
+});
+
+test('practice: on another replay with other rows, an order waits for the first row after everything it had seen', () => {
+  const DAY = 24 * HOUR;
+  const D0 = Date.UTC(2026, 0, 1);
+  // Hourly bars that climb through each day, and the daily bars made of them: two replays with different rows.
+  const hours = new BarData();
+  for (let d = 0; d < 10; d++) {
+    for (let h = 0; h < 24; h++) {
+      const price = 100 + h + d * 30;
+      hours.push(D0 + d * DAY + h * HOUR, price, price + 0.5, price - 0.5, price + 0.4, 1);
+    }
+  }
+  const days = resample([hours], timeframeById.get('1D'), 0);
+  const begin = () => {
+    const daily = new Replay({ sources: [days] });
+    daily.seekTo(5); // days 0 to 4 have happened, day 4 to its close
+    const practice = new Practice(daily, { capital: 100_000 });
+    practice.sync();
+    practice.buy(1);
+    return { daily, practice };
+  };
+
+  // The hourly replay stands where the daily one did: before the daily replay's next row, so after all of day 4.
+  const { daily, practice } = begin();
+  const hourly = new Replay({ sources: [hours] });
+  hourly.seekTo(hourly.lowerBound(daily.horizon));
+  assert.equal(hourly.position, 5 * 24);
+  practice.attach(hourly);
+  practice.sync();
+  assert.equal(practice.actions.length, 1, 'the order is still there');
+  assert.equal(practice.broker.fills.length, 0, 'and has not filled inside the day that had been seen');
+  hourly.step(1);
+  practice.sync();
+  const [fill] = practice.broker.fills;
+  assert.equal(fill.time, D0 + 5 * DAY, "it fills on the next day's first hour");
+  assert.equal(fill.price, 250);
+  // The report begins where the session began, not at the first row of the new replay.
+  const { equity } = practice.report();
+  assert.ok(equity.time[0] >= D0 + 4 * DAY, new Date(equity.time[0]).toISOString());
+
+  // A replay put at an earlier moment (the start of day 4) is a step back: what was done after it is taken back.
+  const again = begin();
+  const early = new Replay({ sources: [hours] });
+  early.seek(again.daily.time);
+  assert.equal(early.position, 4 * 24 + 1);
+  again.practice.attach(early);
+  again.practice.sync();
+  assert.equal(again.practice.actions.length, 0);
+  early.seekTo(early.length);
+  again.practice.sync();
+  assert.equal(again.practice.broker.fills.length, 0);
+});
+
+test('practice: copies of the same rows are the same rows, and a replay moved after attach never runs the account ahead', () => {
+  const data = walk(400, 21);
+  const first = new Practice(new Replay({ sources: [data], timeframe: '5m' }), { capital: 50_000 });
+  first.replay.seekTo(100);
+  first.sync();
+  first.replay.seekTo(150);
+  first.sync();
+  first.buy(2);
+  first.replay.seekTo(200);
+  first.sync();
+  first.setStop(1);
+  first.replay.seekTo(260);
+  first.sync();
+  const fills = first.broker.fills.map((f) => ({ ...f }));
+  const curve = first.report().equity;
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].time, data.time[150]);
+
+  // A feed hands out new arrays on every call: the same rows in other objects.
+  const copy = new Replay({ sources: [data.slice(0, data.length)], timeframe: '15m' });
+  copy.seekTo(260);
+  first.attach(copy);
+  first.sync();
+  assert.deepEqual(first.broker.fills, fills);
+  assert.equal(first.actions.length, 2);
+  assert.equal(first.report().equity.time[0], curve.time[0], 'the session still begins where it began');
+
+  // Attached, then moved back before the account was brought in step: the broker sees no row past the replay,
+  // and what was done after that moment is gone (the buy at row 150 does not fill at row 120).
+  const other = new Replay({ sources: [data.slice(0, data.length)], timeframe: '1h' });
+  other.seekTo(260);
+  first.attach(other);
+  other.seekTo(120);
+  first.sync();
+  assert.ok(first.broker.time <= other.time);
+  assert.equal(first.actions.length, 0);
+  other.seekTo(300);
+  first.sync();
+  assert.equal(first.broker.fills.length, 0);
 });
 
 /* ───────────── The formula indicator ───────────── */

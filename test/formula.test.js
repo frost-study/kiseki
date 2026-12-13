@@ -520,7 +520,24 @@ test('formula: limits', () => {
   fails('sma(close, 2) + sma(close, 3) + sma(close, 4)', { maxNodes: 4 }, 'This formula is too complex');
   const many = Array.from({ length: 450 }, (_, i) => `close[${i + 1}]`).join(' + ');
   fails(many, { maxLength: 1e5 }, 'This formula is too complex');
-  assert.equal(compileFormula(many, { maxLength: 1e5, maxNodes: 1000 }).outputs.length, 1);
+  // Under the node limit it is still too many arrays to hold: memory has a limit of its own.
+  fails(many, { maxLength: 1e5, maxNodes: 1000 }, 'This formula is too complex: it needs {n} series in memory');
+  assert.equal(compileFormula(many, { maxLength: 1e5, maxNodes: 1000, maxArrays: 1000 }).outputs.length, 1);
+  // 60 different RSIs are 60 results and 120 arrays of hidden state: within every other limit, but not this one.
+  const hungry = `c = close\n${Array.from({ length: 60 }, (_, i) => `rsi(c, ${i + 2})`).join(' + ')}`;
+  assert.throws(() => compileFormula(hungry), (e) => e instanceof FormulaError && e.params.max === 64 && e.params.n > 64 && e.line === 1);
+  // Time: the windows of a formula may add up to 10,000 bars, since a bar can cost that many operations.
+  assert.equal(compileFormula('highest(high, 5000) - lowest(low, 5000)').outputs.length, 1);
+  fails('highest(high, 5000) - lowest(low, 5000) + sma(close, 1)', undefined, 'This formula is too heavy');
+  fails('stdev(close, 5000) + sma(close, 2)', undefined, 'This formula is too heavy'); // stdev passes over its window twice
+  assert.equal(compileFormula('sma(close, 5000) + sma(close, 5000) + ema(close, 5000)').outputs.length, 1, 'equal windows are computed once');
+  assert.throws(() => compileFormula(Array.from({ length: 199 }, (_, i) => `highest(c,${5000 - i})`).join('+').replace(/^/, 'c=close\n'), { maxArrays: 1000 }), (e) => e.template.startsWith('This formula is too heavy') && e.params.n > 900_000);
+  assert.equal(compileFormula('ema(close, 20) - ema(close, 50)', { maxWork: 70 }).outputs.length, 1);
+  fails('ema(close, 20) - ema(close, 50)', { maxWork: 69 }, 'This formula is too heavy');
+  // A shift of a shift is one shift, and the limit is on the whole of it.
+  assert.equal(compileFormula('close[2500][2500]').lookback, 5000);
+  fails('close[2500][2501]', undefined, 'A formula can look back at most');
+  assert.throws(() => compileFormula('x = close[5000]\nx[1]'), (e) => e.params.n === 5001 && e.line === 2);
   fails(Array(17).fill('close').join('\n'), undefined, 'A formula can have at most');
   assert.equal(compileFormula(Array(16).fill('close').join('\n')).outputs.length, 16);
   fails(`${'('.repeat(70)}close${')'.repeat(70)}`, undefined, 'This formula is nested too deeply');

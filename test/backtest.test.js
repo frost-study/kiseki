@@ -241,6 +241,74 @@ test('broker: a stop and a target both inside one bar: the stop is taken to come
   assert.deepEqual([s.fills.at(-1).reason, s.fills.at(-1).price, s.fills.at(-1).side, s.fills.at(-1).qty], ['protective stop', 104.25, 'buy', 2]);
 });
 
+test('broker: an order the path reaches before the stop or the target fills first, and only then does stop-first decide', () => {
+  for (const reduceOnly of [true, false]) {
+    const b = new Broker({ capital: 10_000 });
+    b.onBar(0, 100, 100, 100, 100);
+    b.submit({ side: 'buy', qty: 1 });
+    b.onBar(1, 100, 100, 100, 100);
+    b.setStop(95);
+    b.setTarget(105);
+    b.submit({ side: 'sell', qty: 1, type: 'limit', price: 103, reduceOnly });
+    // 100 → 106 → 90 → 100: the limit at 103 lies before the target, and long before the stop.
+    b.onBar(2, 100, 106, 90, 100);
+    assert.deepEqual(b.fills.slice(1).map((f) => [f.side, f.price, f.reason]), [['sell', 103, 'limit']], `reduceOnly ${reduceOnly}`);
+    assert.equal(b.position.qty, 0);
+    assert.equal(b.equity, 10_003);
+  }
+  // With nothing in between, the stop is still taken to come first.
+  const b = new Broker({ capital: 10_000 });
+  b.onBar(0, 100, 100, 100, 100);
+  b.submit({ side: 'buy', qty: 1 });
+  b.onBar(1, 100, 100, 100, 100);
+  b.setStop(95);
+  b.setTarget(105);
+  b.submit({ side: 'sell', qty: 1, type: 'limit', price: 105.5, reduceOnly: true });
+  b.onBar(2, 100, 106, 90, 100);
+  assert.deepEqual(b.fills.slice(1).map((f) => [f.side, f.price, f.reason]), [['sell', 95, 'protective stop']]);
+});
+
+test('broker: a level the position opened beyond triggers at once, at the price there is, on bars and on ticks alike', () => {
+  // A stop nearer than the slippage: the entry fills beyond its own stop.
+  const run = (feed) => {
+    const b = new Broker({ capital: 10_000, slippage: 2 });
+    feed(b, 0, 101);
+    b.submit({ side: 'buy', qty: 1, type: 'stop', price: 105, attach: { stop: { distance: 1 } } });
+    return b;
+  };
+  const bars = run((b, t, p) => b.onBar(t, p, p, p, p));
+  bars.onBar(1, 101, 130, 100, 110); // 101 → 100 → 130 → 110: entered on the way up at 105 + 2, stop at 106
+  assert.deepEqual(bars.fills.map((f) => [f.side, f.price, f.reason]), [['buy', 107, 'stop'], ['sell', 103, 'protective stop']]);
+  const ticks = run((b, t, p) => b.onPrice(t, p));
+  ticks.onPrice(1, 105);
+  assert.deepEqual(ticks.fills.map((f) => [f.side, f.price, f.reason]), [['buy', 107, 'stop'], ['sell', 103, 'protective stop']]);
+
+  // A target set before the entry, and an entry that gaps past it: the target is a limit through the market.
+  const gap = new Broker({ capital: 10_000 });
+  gap.onPrice(0, 99);
+  gap.submit({ side: 'buy', qty: 1, type: 'stop', price: 100 });
+  gap.setTarget(105);
+  gap.onPrice(1, 107);
+  assert.deepEqual(gap.fills.map((f) => [f.side, f.price, f.reason]), [['buy', 107, 'stop'], ['sell', 107, 'target']]);
+  assert.equal(gap.equity, 10_000);
+  // A target that rested while the position was open still fills at its own price.
+  const rest = new Broker({ capital: 10_000 });
+  rest.onPrice(0, 99);
+  rest.submit({ side: 'buy', qty: 1 });
+  rest.setTarget(105);
+  rest.onPrice(1, 100);
+  rest.onPrice(2, 107);
+  assert.deepEqual(rest.fills.map((f) => [f.side, f.price, f.reason]), [['buy', 100, 'market'], ['sell', 105, 'target']]);
+
+  // A short opened above its target, in a bar that goes on up: the target buys back where the entry was.
+  const short = new Broker({ capital: 10_000 });
+  short.onBar(0, 100, 100, 100, 100);
+  short.submit({ side: 'sell', qty: 1, type: 'limit', price: 103 });
+  short.setTarget(106);
+  short.onBar(1, 100, 120, 99, 110);
+  assert.deepEqual(short.fills.map((f) => [f.side, f.price, f.reason]), [['sell', 103, 'limit'], ['buy', 103, 'target']]);
+});
+
 test('broker: an entry inside a bar is stopped out only on the rest of the path', () => {
   const run = (close) => {
     const b = new Broker();

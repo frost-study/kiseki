@@ -217,12 +217,16 @@ export function createChartWidget(container, options = {}) {
     if (player) {
       // A timeframe switch during a replay: the same moment, on the new bars.
       const at = player.time;
+      const horizon = player.replay.horizon;
       const playing = player.playing;
       player.stop({ restore: false });
       replayFull = data;
       applySampleTrades(data);
       player = createPlayer();
-      seekReplay(at);
+      // Everything before the old replay's next row had happened, so the new rows before it have too: a daily bar
+      // that was complete is all of its hours. (At the end, or between rows of one time, the time itself decides.)
+      if (horizon > at && horizon < Infinity) player.seekTo(Math.max(1, player.replay.lowerBound(horizon)));
+      else seekReplay(at);
       // Once the new replay stands at the moment: the practice account is rebuilt on its rows up to there.
       if (paper.active) paper.attach(player);
       if (playing) player.play();

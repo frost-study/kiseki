@@ -1203,7 +1203,7 @@ export interface Formula {
  * Compile a formula: an expression over the bars such as `crossover(close, highest(high, 20)[1])`. The text is
  * parsed by hand and never run as code, its size is limited, and it cannot reach a later bar.
  */
-export function compileFormula(source: string, limits?: { maxLength?: number; maxNodes?: number; maxOutputs?: number }): Formula;
+export function compileFormula(source: string, limits?: { maxLength?: number; maxNodes?: number; maxOutputs?: number; maxArrays?: number; maxWork?: number }): Formula;
 
 export class FormulaError extends Error {
   /** The message with `{name}` placeholders, for translation, and what goes in them. */

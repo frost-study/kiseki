@@ -40,6 +40,8 @@ export { FORMULA_FUNCTIONS, FORMULA_SERIES } from './functions.js';
  */
 
 const MAX_DEPTH = 64;
+/** Steps that look over a window of `p` bars, and how many passes over it a bar can take. */
+const WINDOW_WORK = { sma: 1, ema: 1, rma: 1, wma: 1, sum: 1, count: 1, highest: 1, lowest: 1, stdev: 2 };
 /** A Map, not an object: a name such as `constructor` must not find anything inherited. */
 const LITERALS = new Map([['true', [1, 'bool']], ['false', [0, 'bool']], ['na', [NaN, 'any']]]);
 const WORDS = new Set(['and', 'or', 'not']);
@@ -56,9 +58,11 @@ const BOTH_TYPES = 'one is a number and the other a true/false condition';
 /**
  * Compile a formula. Throws a FormulaError when the text is not a formula that can run.
  * @param {string} source
- * @param {{ maxLength?: number, maxNodes?: number, maxOutputs?: number }} [limits]
+ * @param {{ maxLength?: number, maxNodes?: number, maxOutputs?: number, maxArrays?: number, maxWork?: number }} [limits]
+ *   maxArrays: how many arrays of the data's length a bound formula may hold (its memory); maxWork: how many
+ *   bars its windows may add up to, which is what one bar can cost to compute (its time)
  */
-export function compileFormula(source, { maxLength = 4000, maxNodes = 400, maxOutputs = 16 } = {}) {
+export function compileFormula(source, { maxLength = 4000, maxNodes = 400, maxOutputs = 16, maxArrays = 64, maxWork = 10_000 } = {}) {
   const text = String(source ?? '');
   try {
     if (text.length > maxLength) {
@@ -72,7 +76,7 @@ export function compileFormula(source, { maxLength = 4000, maxNodes = 400, maxOu
       if (!last) throw new FormulaError('The formula is empty: write an expression such as ema(close, 20)', {}, 0, text.length);
       results.push({ v: last, name: last.name });
     }
-    return new Formula(text, graph, results);
+    return new Formula(text, graph, results, { maxArrays, maxWork });
   } catch (error) {
     if (error instanceof FormulaError) locate(error, text);
     throw error;
@@ -405,7 +409,12 @@ class Parser {
         throw new FormulaError('A formula can look back at most {max} bars, but [{n}] asks for more', { max: MAX_LENGTH, n: bars }, open.pos, close.end);
       }
       this.#at(v.pos, close.end);
-      v = this.#value(this.#g.shift(v.n, bars), v.pos, close.end);
+      const shifted = this.#g.shift(v.n, bars);
+      // x[a][b] is x[a + b]: the limit is on how far back the whole of it reaches.
+      if (shifted.op === 'shift' && shifted.p > MAX_LENGTH) {
+        throw new FormulaError('A formula can look back at most {max} bars, but [{n}] asks for more', { max: MAX_LENGTH, n: shifted.p }, v.pos, close.end);
+      }
+      v = this.#value(shifted, v.pos, close.end);
     }
     return v;
   }
@@ -548,7 +557,7 @@ class Parser {
 
 /** A compiled formula: what it computes, and `bind()` for an instance with buffers of its own. */
 class Formula {
-  constructor(source, graph, results) {
+  constructor(source, graph, results, limits) {
     this.source = source;
     // Outputs get arrays of their own: a constant is broadcast, and a raw column is copied rather than handed out.
     const roots = results.map(({ v }) => {
@@ -588,6 +597,18 @@ class Formula {
       steps.push(s);
     }
     for (const s of steps) for (let k = 0; k < (HIDDEN[s.op] ?? 0); k++) s.h.push(slots++);
+    // What it will cost to run, known before it runs. Memory: every step (and hidden state) is an array as long
+    // as the data. Time: a window of n bars can cost n operations on every bar (always for highest, lowest, wma
+    // and stdev, and for the running sums wherever a value in the window is unknown).
+    const arrays = slots - columns.length;
+    if (arrays > limits.maxArrays) {
+      throw new FormulaError('This formula is too complex: it needs {n} series in memory, and at most {max} are allowed', { n: arrays, max: limits.maxArrays }, 0, source.length);
+    }
+    let work = 0;
+    for (const s of steps) if (WINDOW_WORK[s.op]) work += WINDOW_WORK[s.op] * s.p;
+    if (work > limits.maxWork) {
+      throw new FormulaError('This formula is too heavy: its windows add up to {n} bars, and at most {max} are allowed', { n: work, max: limits.maxWork }, 0, source.length);
+    }
 
     this.outputs = Object.freeze(
       results.map(({ v, name }, k) => {

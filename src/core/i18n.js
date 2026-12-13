@@ -387,6 +387,8 @@ const messages = {
     // ── Formula errors (the templates of FormulaError) ──
     'This formula is too long: it has {length} characters, and at most {max} are allowed': '数式が長すぎます: {length} 文字あります(上限は {max} 文字)',
     'This formula is too complex: it needs more than {max} steps to compute': '数式が複雑すぎます: 計算に {max} を超える手順が必要です',
+    'This formula is too complex: it needs {n} series in memory, and at most {max} are allowed': '数式が複雑すぎます: メモリ上に {n} 本の系列が必要です(上限は {max} 本)',
+    'This formula is too heavy: its windows add up to {n} bars, and at most {max} are allowed': '数式が重すぎます: 期間の合計が {n} 本になります(上限は {max} 本)',
     'A formula can have at most {max} outputs': '出力は {max} 個までです',
     'This formula is nested too deeply: at most {max} levels are allowed': '入れ子が深すぎます(上限は {max} 段)',
     'The formula is empty: write an expression such as ema(close, 20)': '数式が空です。ema(close, 20) のような式を書いてください',
