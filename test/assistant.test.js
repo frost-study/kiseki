@@ -1,0 +1,579 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import '../src/drawings/tools.js';
+import '../src/indicators/builtins.js';
+import '../src/series/builtins.js';
+import { createActions, checkInput, isoTime, parseTime } from '../src/assistant/actions.js';
+import { sseParser } from '../src/assistant/client.js';
+import { describeTool, renderMarkdown } from '../src/assistant/panel.js';
+import { READ_ONLY, TOOLS, TOOL_NAMES, toolName } from '../src/assistant/schema.js';
+import { BarData } from '../src/core/BarData.js';
+import { indicators } from '../src/core/Registry.js';
+import { timeZone } from '../src/core/timezone.js';
+import { DemoFeed } from '../src/data/feed.js';
+import { DrawingManager } from '../src/drawings/DrawingManager.js';
+import { Indicator } from '../src/indicators/Indicator.js';
+import { createClaudeBridge, lineReader, normalizeResult, parseEnvFile } from '../tools/claude-bridge.mjs';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const HOUR = 3_600_000;
+const T0 = Date.UTC(2026, 10, 2, 0, 0); // 2 Nov 2026, 09:00 in Tokyo
+
+/* ───────────── A widget made of real data, indicators and drawings, without a DOM ───────────── */
+
+function fakeWidget(bars = 300) {
+  const data = new BarData();
+  for (let i = 0; i < bars; i++) {
+    const base = 100 + Math.sin(i / 10) * 10 + i * 0.05;
+    data.push(T0 + i * HOUR, base, base + 1 + (i % 7) * 0.1, base - 1 - (i % 5) * 0.1, base + 0.5, 1000 + i);
+  }
+  let lineId = 0;
+  const calls = [];
+  const chart = {
+    data,
+    zone: timeZone('Asia/Tokyo'),
+    main: { precision: 2 },
+    type: 'candlestick',
+    scaleMode: 'linear',
+    panes: [{ scale: { auto: true } }],
+    indicators: [],
+    priceLines: [],
+    symbol: { name: 'FABLE' },
+    revision: 0,
+    emit() {},
+    invalidate() {},
+    visibleBars: () => [bars - 100, bars - 1],
+    addIndicator(id, inputs, styles) {
+      const ind = new Indicator(indicators.get(id), inputs, styles ?? {});
+      ind.setData(data);
+      this.indicators.push(ind);
+      return ind;
+    },
+    removeIndicator(ind) {
+      this.indicators = this.indicators.filter((i) => i !== ind);
+    },
+    updateIndicator(ind, inputs) {
+      if (inputs) ind.setInputs(inputs);
+    },
+    setIndicatorVisible(ind, visible) {
+      ind.visible = visible;
+    },
+    addPriceLine(options) {
+      const line = { id: `p${++lineId}`, ...options };
+      this.priceLines.push(line);
+      return line;
+    },
+    removePriceLine(line = null) {
+      this.priceLines = line === null ? [] : this.priceLines.filter((l) => l.id !== line && l !== line);
+    },
+    setVisibleTimeRange: (a, b) => calls.push(['range', a, b]),
+    showLastBars: (n) => calls.push(['last', n]),
+    scrollToTime: (t) => calls.push(['center', t]),
+    fitContent: () => calls.push(['fit']),
+    scrollToRealtime: () => calls.push(['latest']),
+    setScaleMode(mode) {
+      this.scaleMode = mode;
+    },
+    setType(type) {
+      this.type = type;
+    },
+  };
+  chart.drawings = new DrawingManager(chart);
+  const feed = new DemoFeed({ ticks: 4000, fineDays: 2 });
+  const state = { symbol: 'FABLE', tf: '1h', compare: [], live: true, theme: 'auto', scheme: 'wa', lang: 'ja', speed: 20 };
+  const widget = {
+    chart,
+    feed,
+    state,
+    setType: (t) => chart.setType(t),
+    setTheme(theme, scheme) {
+      state.theme = theme;
+      state.scheme = scheme;
+    },
+    setLanguage: (lang) => (state.lang = lang),
+    setTimeZone: (zone) => calls.push(['zone', zone]),
+    setLive: (on) => (state.live = on),
+    setSampleTrades: (on) => calls.push(['trades', on]),
+    setScale: (mode) => (mode === 'auto' ? (chart.panes[0].scale.auto = !chart.panes[0].scale.auto) : chart.setScaleMode(mode)),
+    replay: () => null,
+  };
+  return { widget, chart, calls, actions: createActions(widget) };
+}
+
+const textOf = (result) => result.content.map((c) => c.text ?? '').join('');
+
+/* ───────────── Schema ───────────── */
+
+test('assistant schema: every tool is well formed and has a runner', async () => {
+  assert.equal(new Set(TOOL_NAMES).size, TOOLS.length, 'names are unique');
+  for (const tool of TOOLS) {
+    assert.match(tool.name, /^[a-z_]{3,40}$/);
+    assert.ok(tool.description.length > 20, `${tool.name} explains itself`);
+    assert.equal(tool.input_schema.type, 'object');
+    assert.equal(tool.input_schema.additionalProperties, false, `${tool.name} rejects unknown keys`);
+    for (const key of tool.input_schema.required ?? []) assert.ok(tool.input_schema.properties[key], `${tool.name}.${key} is described`);
+  }
+  assert.ok(READ_ONLY.has('get_bars') && !READ_ONLY.has('set_symbol'));
+  assert.equal(toolName('mcp__kiseki__set_symbol'), 'set_symbol');
+  // Every tool reaches a handler: an input that fails the schema check would say so, an unknown handler says "unknown tool".
+  const { actions } = fakeWidget();
+  for (const name of TOOL_NAMES) assert.doesNotMatch(textOf(await actions.run(name, { nonsense: 1 })), /unknown tool/);
+  assert.match(textOf(await actions.run('rm_rf', {})), /unknown tool/);
+});
+
+test('assistant checkInput: types, required keys, enums, ranges and unknown keys', () => {
+  const schema = TOOLS.find((t) => t.name === 'replay').input_schema;
+  assert.equal(checkInput(schema, { action: 'play' }), null);
+  assert.match(checkInput(schema, {}), /action is required/);
+  assert.match(checkInput(schema, { action: 'rewind' }), /one of/);
+  assert.match(checkInput(schema, { action: 'step', bars: 0 }), /at least 1/);
+  assert.match(checkInput(schema, { action: 'step', bars: 1.5 }), /integer/);
+  assert.match(checkInput(schema, { action: 'play', loud: true }), /no "loud"/);
+  const drawing = TOOLS.find((t) => t.name === 'add_drawing').input_schema;
+  assert.match(checkInput(drawing, { tool: 'trend', points: [{ time: 1, price: 'x' }] }), /points\[0\]\.price should be number/);
+  assert.equal(checkInput(drawing, { tool: 'trend', points: [{ time: '2026-11-02', price: 1 }] }), null);
+});
+
+/* ───────────── Times ───────────── */
+
+test('assistant times: ISO in the chart zone, and back, across a change of summer time', () => {
+  const tokyo = timeZone('Asia/Tokyo');
+  assert.equal(isoTime(T0, tokyo), '2026-11-02T09:00:00+09:00');
+  assert.equal(isoTime(T0, 0), '2026-11-02T00:00:00Z');
+  assert.equal(isoTime(T0 + 250, tokyo), '2026-11-02T09:00:00.250+09:00');
+  assert.equal(parseTime('2026-11-02T09:00', tokyo), T0, 'without an offset, the chart zone clock');
+  assert.equal(parseTime('2026-11-02 09:00:00', tokyo), T0);
+  assert.equal(parseTime('2026-11-02T00:00:00Z', tokyo), T0, 'an explicit Z wins');
+  assert.equal(parseTime('2026-11-02T01:00:00+01:00', tokyo), T0);
+  assert.equal(parseTime('2026-11-02', tokyo), T0 - 9 * HOUR, 'a date alone is midnight on that clock');
+  assert.equal(parseTime(T0, tokyo), T0);
+  assert.throws(() => parseTime('next tuesday', tokyo), /ISO 8601/);
+  // New York left summer time at 2:00 on 1 Nov 2026: noon on the 2nd is UTC-5, noon on 31 Oct is UTC-4.
+  const ny = timeZone('America/New_York');
+  assert.equal(isoTime(Date.UTC(2026, 10, 2, 17), ny), '2026-11-02T12:00:00-05:00');
+  assert.equal(parseTime('2026-10-31T12:00', ny), Date.UTC(2026, 9, 31, 16));
+  for (const t of [T0, Date.UTC(2026, 2, 8, 7, 30), Date.UTC(2026, 10, 1, 5, 30)]) assert.equal(parseTime(isoTime(t, ny), ny), t, 'round trip');
+});
+
+/* ───────────── Actions on the chart ───────────── */
+
+test('assistant actions: the snapshot says what is on the chart, in the chart zone', async () => {
+  const { actions, chart } = fakeWidget();
+  chart.addIndicator('rsi', { length: 9 });
+  const snap = actions.snapshot();
+  assert.equal(snap.symbol, 'FABLE');
+  assert.equal(snap.timeframe, '1h');
+  assert.equal(snap.bars, 300);
+  assert.equal(snap.last.time, isoTime(T0 + 299 * HOUR, chart.zone));
+  assert.match(snap.last.time, /\+09:00$/);
+  assert.equal(snap.visible.bars, 100);
+  assert.deepEqual(snap.indicators.map((i) => [i.id, i.inputs?.length]), [['rsi', 9]]);
+  assert.match(snap.timeZone, /Asia\/Tokyo \(UTC\+09:00\)/);
+  assert.equal(snap.catalog, undefined, 'the catalog only when asked');
+  const { catalog } = actions.snapshot({ catalog: true });
+  assert.ok(catalog.symbols.some((s) => s.id === 'FABLE'));
+  assert.ok(catalog.indicators.some((i) => i.id === 'bb' && i.inputs.length === 20));
+  assert.deepEqual(catalog.drawingTools.find((t) => t.id === 'hline'), { id: 'hline', points: 1 });
+  assert.ok(catalog.timeframes.includes('1h'));
+  const state = JSON.parse(textOf(await actions.run('get_chart_state', { catalog: true })));
+  assert.ok(state.catalog.indicators.length > 10);
+});
+
+test('assistant actions: bars as CSV, merged when there are too many', async () => {
+  const { actions } = fakeWidget(1200);
+  const last = textOf(await actions.run('get_bars', { last: 3 })).split('\n');
+  assert.equal(last[0], 'time,open,high,low,close,volume');
+  assert.equal(last.length, 4);
+  assert.match(last[3], /^2026-12-22T08:00:00\+09:00,/);
+  const range = textOf(await actions.run('get_bars', { from: '2026-11-02T09:00', to: '2026-11-02T12:00' })).split('\n');
+  assert.equal(range.length, 5, 'from and to are both inclusive');
+  const all = textOf(await actions.run('get_bars', { from: 0, to: Date.UTC(2030, 0) })).split('\n');
+  assert.match(all[0], /1200 bars, merged 3 at a time into 400 rows/);
+  assert.equal(all.length, 402);
+  // a merged row spans bars 0..2: highest high and lowest low of the three, the close of the last
+  const [, o, hi, lo] = all[2].split(',').map(Number);
+  assert.equal(o, 100);
+  assert.ok(hi >= 101 && lo <= 99);
+  assert.equal(textOf(await actions.run('get_bars', { visible: true })).split('\n').length, 101);
+  assert.match(textOf(await actions.run('get_bars', { from: '2031-01-01' })), /no bars/);
+});
+
+test('assistant actions: indicators are added with inputs, read and removed by ref', async () => {
+  const { actions, chart } = fakeWidget();
+  const added = JSON.parse(textOf(await actions.run('add_indicator', { id: 'sma', inputs: { length: 5 }, colors: { value: '2' } })));
+  assert.equal(added.inputs.length, 5);
+  const ind = chart.indicators[0];
+  assert.equal(added.ref, ind.id);
+  assert.equal(ind.styles.value.color, 2, 'a palette index stays a number');
+  const bad = await actions.run('add_indicator', { id: 'sma', inputs: { period: 5 } });
+  assert.ok(bad.isError);
+  assert.match(textOf(bad), /no input period; it takes length/);
+  assert.ok((await actions.run('add_indicator', { id: 'astrology' })).isError);
+
+  const values = textOf(await actions.run('get_indicator_values', { ref: added.ref, last: 3 })).split('\n');
+  assert.equal(values[0], 'time,value');
+  assert.equal(values.length, 4);
+  const closes = [297, 298, 299].map((i) => chart.data.close[i]);
+  const sma = chart.data.close.slice(295, 300).reduce((a, b) => a + b) / 5;
+  assert.ok(Math.abs(Number(values[3].split(',')[1]) - sma) < 0.006, `${values[3]} vs ${sma} (${closes}), at the symbol's precision`);
+  // a unique indicator can be named by its id too
+  assert.equal(textOf(await actions.run('get_indicator_values', { ref: 'sma', last: 1 })).split('\n').length, 2);
+
+  await actions.run('update_indicator', { ref: added.ref, inputs: { length: 8 }, visible: false });
+  assert.equal(ind.inputs.length, 8);
+  assert.equal(ind.visible, false);
+  await actions.run('add_indicator', { id: 'rsi' });
+  assert.match(textOf(await actions.run('remove_indicator', { ref: 'all' })), /sma .*rsi/);
+  assert.equal(chart.indicators.length, 0);
+});
+
+test('assistant actions: drawings at times and prices, one undo step each', async () => {
+  const { actions, chart } = fakeWidget();
+  const res = JSON.parse(textOf(await actions.run('add_drawing', { tool: 'trend', points: [{ time: '2026-11-02T09:00', price: 100 }, { time: T0 + 10 * HOUR, price: 105.5 }], color: '#c33' })));
+  assert.equal(chart.drawings.items.length, 1);
+  assert.deepEqual(chart.drawings.items[0].points, [{ t: T0, p: 100 }, { t: T0 + 10 * HOUR, p: 105.5 }]);
+  assert.equal(chart.drawings.items[0].color, '#c33');
+  assert.equal(res.points[0].time, '2026-11-02T09:00:00+09:00');
+  assert.match(textOf(await actions.run('add_drawing', { tool: 'hline', points: [{ time: T0, price: 1 }, { time: T0, price: 2 }] })), /hline takes 1 point, not 2/);
+  assert.match(textOf(await actions.run('add_drawing', { tool: 'spiral', points: [{ time: T0, price: 1 }] })), /no drawing tool spiral/);
+  await actions.run('add_drawing', { tool: 'hline', points: [{ time: T0, price: 101 }] });
+  assert.equal(actions.snapshot().drawings.length, 2);
+  assert.ok(chart.drawings.canUndo, 'the person can take it back');
+  chart.drawings.undo();
+  assert.equal(chart.drawings.items.length, 1);
+  assert.match(textOf(await actions.run('remove_drawing', { ref: 'all' })), /removed 1 drawing$/);
+  assert.ok((await actions.run('remove_drawing', { ref: 'd999' })).isError);
+});
+
+test('assistant actions: price lines, view, scale, display', async () => {
+  const { actions, chart, widget, calls } = fakeWidget();
+  const line = JSON.parse(textOf(await actions.run('add_price_line', { price: 104.25, title: 'target' })));
+  assert.equal(chart.priceLines[0].price, 104.25);
+  assert.deepEqual(chart.priceLines[0].dash, [5, 4]);
+  assert.equal(actions.snapshot().priceLines[0].title, 'target');
+  await actions.run('remove_price_line', { ref: line.ref });
+  assert.equal(chart.priceLines.length, 0);
+  assert.ok((await actions.run('remove_price_line', { ref: 'all' })).isError);
+
+  await actions.run('set_view', { from: '2026-11-03', to: '2026-11-05' });
+  assert.deepEqual(calls.at(-1), ['range', Date.UTC(2026, 10, 2, 15), Date.UTC(2026, 10, 4, 15)]);
+  assert.ok((await actions.run('set_view', { from: '2026-11-05', to: '2026-11-03' })).isError);
+  await actions.run('set_view', { last: 50 });
+  assert.deepEqual(calls.at(-1), ['last', 50]);
+  assert.ok((await actions.run('set_view', {})).isError);
+
+  await actions.run('set_price_scale', { mode: 'log', auto: false });
+  assert.equal(chart.scaleMode, 'log');
+  assert.equal(chart.panes[0].scale.auto, false);
+
+  await actions.run('set_display', { theme: 'dark', language: 'en', time_zone: 'Europe/London', sample_trades: true });
+  assert.deepEqual([widget.state.theme, widget.state.scheme, widget.state.lang], ['dark', 'wa', 'en']);
+  assert.ok(calls.some((c) => c[0] === 'zone' && c[1] === 'Europe/London'));
+  assert.match(textOf(await actions.run('set_display', { time_zone: 'Mars/Olympus' })), /unknown time zone/);
+  assert.ok((await actions.run('set_display', {})).isError);
+
+  assert.equal(textOf(await actions.run('set_chart_type', { type: 'line' })), '{"chartType":"line"}');
+  assert.match(textOf(await actions.run('set_chart_type', { type: 'pie' })), /no chart type pie/);
+  assert.match(textOf(await actions.run('set_timeframe', { timeframe: '7m' })), /not available/);
+  assert.match(textOf(await actions.run('set_symbol', { symbol: 'NOPE' })), /no symbol NOPE/);
+  assert.match(textOf(await actions.run('replay', { action: 'play' })), /no replay is on/);
+  assert.match(textOf(await actions.run('compare', { symbol: 'FABLE' })), /cannot add comparisons/);
+});
+
+/* ───────────── Panel helpers ───────────── */
+
+test('assistant panel: Markdown is escaped before it is formatted', () => {
+  const html = renderMarkdown('**High** at `41,000` <script>alert(1)</script>\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |');
+  assert.ok(!html.includes('<script>'));
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('<strong>High</strong>') && html.includes('<code>41,000</code>'));
+  assert.ok(html.includes('<ul><li>one</li><li>two</li></ul>'));
+  assert.ok(html.includes('<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>'));
+  assert.equal(renderMarkdown('```\n<b>x</b>\n```'), '<pre><code>&lt;b&gt;x&lt;/b&gt;</code></pre>');
+  assert.equal(describeTool('set_timeframe', { timeframe: '4h' }, 'ja'), '時間足を 4h に');
+  assert.equal(describeTool('add_indicator', { id: 'bb', inputs: { length: 30 } }, 'en'), 'Adding BB (length 30)');
+  for (const name of TOOL_NAMES) assert.notEqual(describeTool(name, {}, 'ja'), name, `${name} has words`);
+});
+
+test('assistant client: an event stream is split into events whatever the chunk boundaries', () => {
+  const events = [];
+  const feed = sseParser((e) => events.push(e));
+  const stream = ': open\n\ndata: {"type":"text","text":"a\\nb"}\n\ndata: {"type":"done"}\n\ndata: {broken\n\n';
+  for (let i = 0; i < stream.length; i += 3) feed(stream.slice(i, i + 3));
+  assert.deepEqual(events, [{ type: 'text', text: 'a\nb' }, { type: 'done' }]);
+});
+
+/* ───────────── Bridge ───────────── */
+
+test('bridge helpers: .env files, lines, and what a page may hand back to Claude', () => {
+  assert.deepEqual(parseEnvFile('# c\nexport A=1\nB = "two words"\nC=x # note\nD=\'q\'\nbad line\n'), { A: '1', B: 'two words', C: 'x', D: 'q' });
+  const lines = [];
+  const read = lineReader((l) => lines.push(l));
+  read('{"a":1}\n{"b"');
+  read(':2}\n\n');
+  assert.deepEqual(lines, ['{"a":1}', '{"b":2}']);
+  assert.deepEqual(normalizeResult({ content: [{ type: 'text', text: 'ok' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }, { type: 'image', data: 'x', mimeType: 'image/svg+xml' }, { type: 'resource' }] }), {
+    content: [{ type: 'text', text: 'ok' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }],
+  });
+  assert.deepEqual(normalizeResult(null), { content: [{ type: 'text', text: 'done' }] });
+  assert.deepEqual(normalizeResult({ isError: true }), { content: [{ type: 'text', text: 'failed' }], isError: true });
+});
+
+/**
+ * A stand-in for `claude -p` with stream-json: it starts the MCP server it is given (the real tools/kiseki-mcp.mjs), and
+ * for each message calls one chart tool through it and answers with what the tool returned. It writes how it was started
+ * (arguments, whether an API key was in its environment) to FAKE_CLAUDE_LOG.
+ */
+const FAKE_CLAUDE = `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('9.9.9 (Claude Code)'); process.exit(0); }
+if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', email: 'someone@example.com' })); process.exit(0); }
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ args, apiKey: process.env.ANTHROPIC_API_KEY ?? null }) + '\\n');
+const config = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.kiseki;
+const server = spawn(config.command, config.args, { env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'inherit'] });
+const waiting = new Map();
+let next = 1;
+createInterface({ input: server.stdout }).on('line', (line) => { const m = JSON.parse(line); waiting.get(m.id)?.(m); });
+const rpc = (method, params) => new Promise((resolve) => { const id = next++; waiting.set(id, resolve); server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\\n'); });
+await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '1' } });
+const { result: { tools } } = await rpc('tools/list', {});
+out({ type: 'system', subtype: 'init', model: 'claude-fake-1', mcp_servers: [{ name: 'kiseki', status: 'connected' }], tools: tools.map((t) => 'mcp__kiseki__' + t.name) });
+let stop = null;
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'control_request') { stop?.(); return; }
+  const text = msg.message.content[0].text;
+  const ask = /SLOW/.test(text);
+  out({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'text' } } });
+  out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'On it. ' } } });
+  out({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', name: 'mcp__kiseki__set_timeframe' } } });
+  if (ask) { await new Promise((r) => (stop = r)); out({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[internal] interrupted'] }); return; }
+  const { result } = await rpc('tools/call', { name: 'set_timeframe', arguments: { timeframe: '4h' } });
+  out({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { five_hour: { utilization: 0.25, resetsAt: 1 } } } });
+  out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Tool said: ' + result.content[0].text + (text.includes('<chart_state>') ? ' (with state)' : '') } } });
+  out({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.0123, usage: { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 7 }, duration_ms: 42 });
+});
+`;
+
+let dir;
+let fakeBin;
+let logFile;
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'kiseki-bridge-test-'));
+  fakeBin = join(dir, 'claude');
+  logFile = join(dir, 'log.jsonl');
+  await writeFile(fakeBin, FAKE_CLAUDE);
+  await chmod(fakeBin, 0o755);
+});
+after(() => rm(dir, { recursive: true, force: true }));
+
+/** A server with the bridge on a free port, the fake claude, and no Keychain item or key unless given. */
+async function bridgeServer(extraEnv = {}) {
+  let bridge;
+  const server = createServer(async (req, res) => {
+    if (!(await bridge.handle(req, res))) res.writeHead(404).end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, KISEKI_CLAUDE_BIN: fakeBin, FAKE_CLAUDE_LOG: logFile, KISEKI_KEYCHAIN_SERVICE: `kiseki-test-none-${process.pid}`, ...extraEnv };
+  bridge = createClaudeBridge({ root, port, env });
+  const base = `http://127.0.0.1:${port}/api/claude`;
+  const post = (path, body, headers = {}) => fetch(`${base}/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-kiseki-bridge': '1', ...headers }, body: JSON.stringify(body) });
+  return {
+    base,
+    post,
+    bridge,
+    async close() {
+      bridge.close();
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    },
+  };
+}
+
+/** Send a message and collect the turn's events, answering tool calls with `answer`. */
+async function turn(srv, body, answer = (e) => ({ content: [{ type: 'text', text: `ran ${e.name} ${JSON.stringify(e.input)}` }] }), onOpen = null) {
+  const res = await srv.post('chat', body);
+  if (res.status !== 200) assert.fail(`chat answered ${res.status}: ${await res.text()}`);
+  const events = [];
+  const parse = sseParser((e) => {
+    events.push(e);
+    if (e.type === 'tool') srv.post('tool-result', { conversation: body.conversation, id: e.id, result: answer(e) });
+  });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  onOpen?.();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    parse(value);
+  }
+  return events;
+}
+
+const lastLog = async () => JSON.parse((await readFile(logFile, 'utf8')).trim().split('\n').at(-1));
+
+test('bridge: a turn goes page → Claude Code → MCP server → page and back', async () => {
+  const srv = await bridgeServer({ ANTHROPIC_API_KEY: 'sk-ant-should-not-leak' });
+  try {
+    const status = await (await fetch(`${srv.base}/status`)).json();
+    assert.equal(status.cli.version, '9.9.9');
+    assert.deepEqual(status.subscription, { available: true, plan: 'max' });
+    assert.equal(status.api.source, 'env');
+    assert.ok(!JSON.stringify(status).includes('example.com'), 'the account e-mail stays private');
+
+    const events = await turn(srv, { conversation: 'conv-00000001', text: 'switch to 4h', context: { symbol: 'FABLE' }, backend: 'subscription', model: 'sonnet', effort: 'low' });
+    const types = events.map((e) => e.type);
+    assert.deepEqual(types.filter((t) => t !== 'text_start'), ['model', 'text', 'tool_start', 'tool', 'limits', 'text', 'done']);
+    const tool = events.find((e) => e.type === 'tool');
+    assert.deepEqual([tool.name, tool.input], ['set_timeframe', { timeframe: '4h' }]);
+    assert.equal(events.find((e) => e.type === 'tool_start').name, 'set_timeframe');
+    assert.equal(events.filter((e) => e.type === 'text').map((e) => e.text).join(''), 'On it. Tool said: ran set_timeframe {"timeframe":"4h"} (with state)');
+    const done = events.at(-1);
+    assert.equal(done.ok, true);
+    assert.equal(done.costUsd, 0.0123);
+    assert.deepEqual(done.usage, { input: 15, output: 7 });
+    assert.equal(events.find((e) => e.type === 'limits').windows.five_hour.utilization, 0.25);
+
+    const started = await lastLog();
+    assert.equal(started.apiKey, null, 'on the subscription no API key reaches Claude Code');
+    assert.ok(!started.args.includes('--bare'));
+    const arg = (name) => started.args[started.args.indexOf(name) + 1];
+    assert.equal(arg('--model'), 'sonnet');
+    assert.equal(arg('--effort'), 'low');
+    assert.equal(arg('--tools'), '', 'no built-in tools: only the chart');
+    assert.equal(arg('--allowedTools'), 'mcp__kiseki');
+    assert.equal(arg('--permission-mode'), 'dontAsk');
+    assert.ok(started.args.includes('--strict-mcp-config') && started.args.includes('--no-session-persistence'));
+    assert.deepEqual(JSON.parse(arg('--settings')), { crossSessionInbound: 'refuse' }, "other sessions' messages are turned away");
+
+    // The same conversation keeps its process; a second message is a second turn in it.
+    const again = await turn(srv, { conversation: 'conv-00000001', text: 'again', backend: 'subscription', model: 'sonnet', effort: 'low' });
+    assert.equal(again.at(-1).type, 'done');
+    assert.equal((await readFile(logFile, 'utf8')).trim().split('\n').length, 1, 'no second process');
+    assert.equal(srv.bridge.conversations.size, 1);
+    // Another model is another process.
+    await turn(srv, { conversation: 'conv-00000001', text: 'x', backend: 'subscription', model: 'haiku', effort: 'low' });
+    assert.equal((await readFile(logFile, 'utf8')).trim().split('\n').length, 2);
+    // The old process ending must not take the new one off the list (it would be left running, out of reach).
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(srv.bridge.conversations.size, 1);
+    assert.equal(srv.bridge.conversations.get('conv-00000001').model, 'haiku');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('bridge: pay as you go uses --bare with the key, or a helper command that keeps the key out of the bridge', async () => {
+  let srv = await bridgeServer({ ANTHROPIC_API_KEY: 'sk-ant-test-key' });
+  try {
+    await turn(srv, { conversation: 'conv-api-0001', text: 'hi', backend: 'api' });
+    const started = await lastLog();
+    assert.equal(started.args[0], '--bare');
+    assert.equal(started.apiKey, 'sk-ant-test-key');
+    assert.deepEqual(JSON.parse(started.args[started.args.indexOf('--settings') + 1]), { crossSessionInbound: 'refuse' }, 'the key is not repeated in the arguments');
+  } finally {
+    await srv.close();
+  }
+  srv = await bridgeServer({ KISEKI_API_KEY_COMMAND: 'op read "op://Private/Anthropic/credential"' });
+  try {
+    const status = await (await fetch(`${srv.base}/status`)).json();
+    assert.deepEqual(status.api, { available: true, source: 'command' });
+    await turn(srv, { conversation: 'conv-api-0002', text: 'hi', backend: 'api' });
+    const started = await lastLog();
+    assert.equal(started.apiKey, null);
+    assert.deepEqual(JSON.parse(started.args[started.args.indexOf('--settings') + 1]), { crossSessionInbound: 'refuse', apiKeyHelper: 'op read "op://Private/Anthropic/credential"' });
+  } finally {
+    await srv.close();
+  }
+  srv = await bridgeServer();
+  try {
+    const status = await (await fetch(`${srv.base}/status`)).json();
+    assert.equal(status.api.available, false);
+    const res = await srv.post('chat', { conversation: 'conv-api-0003', text: 'hi', backend: 'api' });
+    assert.equal(res.status, 503);
+    assert.match((await res.json()).error, /Keychain/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('bridge: stopping a turn ends it as stopped, without the internal error text', async () => {
+  const srv = await bridgeServer();
+  try {
+    const events = await turn(srv, { conversation: 'conv-stop-0001', text: 'SLOW', backend: 'subscription' }, undefined, () => setTimeout(() => srv.post('stop', { conversation: 'conv-stop-0001' }), 150));
+    const done = events.at(-1);
+    assert.equal(done.type, 'done');
+    assert.equal(done.stopped, true);
+    assert.equal(done.ok, false);
+    assert.equal(done.error, null);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('bridge: only this machine and its own pages get in', async () => {
+  const srv = await bridgeServer();
+  try {
+    const port = new URL(srv.base).port;
+    const raw = (path, { method = 'GET', headers = {}, body } = {}) =>
+      new Promise((resolve, reject) => {
+        // fetch() will not let a page set Host, so speak HTTP directly
+        import('node:http').then(({ request }) => {
+          const req = request({ host: '127.0.0.1', port, path: `/api/claude/${path}`, method, headers }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          });
+          req.on('error', reject);
+          req.end(body);
+        });
+      });
+    assert.equal(await raw('status', { headers: { host: `evil.example:${port}` } }), 403, 'DNS rebinding: a foreign Host');
+    assert.equal(await raw('status', { headers: { host: `localhost:${port}`, origin: 'https://evil.example' } }), 403, 'another site');
+    assert.equal(await raw('status', { headers: { host: `localhost:${port}` } }), 200);
+    const json = { host: `localhost:${port}`, 'content-type': 'application/json' };
+    assert.equal(await raw('reset', { method: 'POST', headers: json, body: '{}' }), 405, 'no custom header: a form post from anywhere');
+    assert.equal(await raw('reset', { method: 'OPTIONS', headers: json }), 403, 'preflights are refused');
+    assert.equal(await raw('reset', { method: 'POST', headers: { ...json, 'x-kiseki-bridge': '1' }, body: '{}' }), 200);
+    assert.equal(await raw('mcp/call', { method: 'POST', headers: { ...json, 'x-kiseki-token': 'guess' }, body: '{}' }), 403, 'the MCP route needs the startup token');
+    assert.equal((await srv.post('chat', { conversation: 'x', text: 'hi' })).status, 400, 'a malformed conversation id');
+    assert.equal((await srv.post('chat', 'not an object')).status, 400);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('kiseki-mcp: lists the chart tools over stdio', async () => {
+  const child = spawn(process.execPath, [join(root, 'tools/kiseki-mcp.mjs')], { env: { ...process.env, KISEKI_BRIDGE_URL: 'http://127.0.0.1:9/nowhere', KISEKI_TOKEN: 't', KISEKI_CONVERSATION: 'c' } });
+  const replies = [];
+  const done = new Promise((resolve) => {
+    child.stdout.on('data', lineReader((line) => {
+      replies.push(JSON.parse(line));
+      if (replies.length === 4) resolve();
+    }));
+  });
+  const send = (m) => child.stdin.write(`${JSON.stringify(m)}\n`);
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_bars', arguments: {} } });
+  send({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
+  await done;
+  child.kill();
+  const byId = new Map(replies.map((r) => [r.id, r]));
+  assert.equal(byId.get(1).result.serverInfo.name, 'kiseki');
+  assert.equal(byId.get(2).result.tools.length, TOOLS.length);
+  assert.equal(byId.get(2).result.tools.find((t) => t.name === 'capture_chart').annotations.readOnlyHint, true);
+  assert.equal(byId.get(3).result.isError, true, 'no bridge: an error result, not a crash');
+  assert.match(byId.get(3).result.content[0].text, /could not reach the chart/);
+  assert.equal(byId.get(4).error.code, -32601);
+});

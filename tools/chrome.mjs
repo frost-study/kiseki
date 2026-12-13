@@ -66,7 +66,8 @@ export async function withChrome(port, run, extraArgs = []) {
     console.error('No Chrome found. Set CHROME to the path of a Chrome or Chromium binary.');
     process.exit(1);
   }
-  const server = spawn(process.execPath, [join(root, 'tools/serve.mjs'), String(port)], { stdio: 'ignore' });
+  // Without the Claude bridge: pages for screenshots and benchmarks show the chart alone.
+  const server = spawn(process.execPath, [join(root, 'tools/serve.mjs'), String(port)], { stdio: 'ignore', env: { ...process.env, KISEKI_CLAUDE: '0' } });
   const profile = await mkdtemp(join(tmpdir(), 'kiseki-chrome-'));
   const browser = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--hide-scrollbars', '--lang=en-US', ...extraArgs, 'about:blank'], {
     stdio: 'ignore',

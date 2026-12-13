@@ -59,6 +59,19 @@ export class DrawingManager {
     this.#changed();
   }
 
+  /**
+   * Add a drawing from code (an assistant, a host's own levels): one step of undo, like a drawing placed by hand.
+   * @param {{ tool: string, points: {t:number, p:number}[], color?: string|null }} drawing
+   * @returns {object|null} the new item, or null for an unknown tool
+   */
+  add({ tool, points, color = null }) {
+    if (!drawingTools.has(tool) || !Array.isArray(points) || !points.length) return null;
+    const item = { id: `d${++uid}`, tool, points: points.map((p) => ({ t: p.t, p: p.p })), color };
+    this.items.push(item);
+    this.#changed();
+    return item;
+  }
+
   clear() {
     this.items = [];
     this.select(null);

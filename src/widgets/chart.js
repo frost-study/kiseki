@@ -1034,6 +1034,12 @@ export function createChartWidget(container, options = {}) {
     setLive,
     setSampleTrades,
     setTimeZone,
+    /** Overlay another symbol (or take it off again), as the Compare menu does. */
+    toggleCompare,
+    /** The main price scale: 'linear' | 'log' | 'percent', or 'auto' to switch autoscaling on or off. */
+    setScale,
+    /** Replay speed in bars per second, or 'real' for the market's own pace. */
+    setReplaySpeed,
     /** Replay: `startReplay(barIndex)` cuts the chart before that bar; `replay()` is the ReplayPlayer while one is on. */
     startReplay,
     stopReplay,

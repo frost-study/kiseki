@@ -55,6 +55,12 @@ export interface ChartWidget {
   setSampleTrades(on: boolean): void;
   /** Show times in another zone; nothing means the device's zone. */
   setTimeZone(zone?: string | Zone): void;
+  /** Overlay another symbol, or take it off again, as the Compare menu does. */
+  toggleCompare(id: string): void;
+  /** The main price scale's mode, or 'auto' to switch autoscaling on or off. */
+  setScale(mode: 'linear' | 'log' | 'percent' | 'auto'): void;
+  /** Replay speed in bars per second, or 'real' for the market's own pace. */
+  setReplaySpeed(speed: number | 'real'): void;
   /** Start a replay that cuts the chart before the bar at `barIndex`. */
   startReplay(barIndex: number): void;
   stopReplay(): void;

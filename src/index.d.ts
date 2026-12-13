@@ -555,6 +555,8 @@ export interface DrawingManager {
   setTool(id: string | null): void;
   select(item: Drawing | null): void;
   remove(item: Drawing): void;
+  /** Add a drawing from code: one step of undo, like one placed by hand. Null for an unknown tool. */
+  add(drawing: { tool: string; points: DrawingPoint[]; color?: string | null }): Drawing | null;
   clear(): void;
   setColor(item: Drawing, color: string): void;
   readonly canUndo: boolean;
