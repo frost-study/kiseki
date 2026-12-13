@@ -12,6 +12,8 @@
 import { drawingTools, indicators as indicatorDefs, seriesTypes } from '../core/Registry.js';
 import { offsetAt, wallToUtc } from '../core/timezone.js';
 import { TIMEFRAMES, timeframeById } from '../data/timeframes.js';
+import { BUY_IMBALANCE, SELL_IMBALANCE, findImbalances, niceTicks, rowPrice, stackedImbalances } from '../orderflow/footprint.js';
+import { OrderFlow } from '../orderflow/OrderFlow.js';
 import { TOOLS } from './schema.js';
 
 const MAX_ROWS = 500;
@@ -218,6 +220,8 @@ export function createActions(widget) {
       replay: player ? { at: iso(player.time), playing: !!player.playing, done: !!player.done } : null,
       display: { theme: state.theme, scheme: state.scheme, language: state.lang },
     };
+    // Whether get_order_flow has anything to read, without building it (the feed makes it on first use).
+    if ((typeof feed.orderFlow === 'function' && !sym?.static) || chart.orderflow?.hasTrades || chart.orderflow?.hasBook) out.orderFlow = 'recent hours: get_order_flow';
     if (tf?.ticks === 1) out.note = 'raw ticks: open = high = low = close';
     if (withCatalog) out.catalog = catalog();
     return out;
@@ -514,6 +518,7 @@ export function createActions(widget) {
     get_chart_state: (input) => text(snapshot(input)),
     get_bars: (input) => text(barsCsv(input)),
     get_indicator_values: indicatorCsv,
+    get_order_flow: getOrderFlow,
     capture_chart: capture,
     set_symbol: setSymbol,
     set_timeframe: setTimeframe,
@@ -533,6 +538,141 @@ export function createActions(widget) {
   };
 
   /** Run one tool. Never throws: a failure comes back as isError with the reason, for Claude to read. */
+  /* ───── Order flow ───── */
+
+  // The widget loads the feed's order flow into chart.orderflow only while a footprint or liquidity chart is shown,
+  // so for the feed's symbols the tool reads it through an OrderFlow of its own: the same tape and book, the chart's
+  // bars, and the replay's horizon. Order flow a host set on the chart itself is read from there.
+  let own = null;
+  const chartView = {
+    get data() {
+      return chart.data;
+    },
+    get main() {
+      return chart.main;
+    },
+  };
+
+  function orderFlow() {
+    const fed = typeof feed.orderFlow === 'function' ? feed.orderFlow(state.symbol) : null;
+    if (fed?.trades?.length || fed?.book?.length) {
+      if (!own || own.trades !== fed.trades || own.book !== fed.book) {
+        own = new OrderFlow(chartView);
+        own.set(fed);
+      }
+      own.until = chart.orderflow?.until ?? Infinity;
+      return own;
+    }
+    const shown = chart.orderflow;
+    return shown?.hasTrades || shown?.hasBook ? shown : null;
+  }
+
+  /** What the order flow covers, as far as the replay has got: '# trades from … to …; book from … to …'. */
+  function coverage(flow) {
+    const span = (times, length, lowerBound) => {
+      const end = flow.until === Infinity ? length : lowerBound(flow.until);
+      return end > 0 ? `from ${iso(times[0])} to ${iso(times[end - 1])}` : 'none yet at this point of the replay';
+    };
+    const parts = [];
+    if (flow.hasTrades) parts.push(`trades ${span(flow.trades.time, flow.trades.length, (t) => flow.trades.lowerBound(t))}`);
+    if (flow.hasBook) parts.push(`book ${span(flow.book.time, flow.book.length, (t) => flow.book.lowerBound(t))}`);
+    return `# order flow: ${parts.join('; ')}`;
+  }
+
+  /** The bar that holds a time (the last bar by default). */
+  function barAt(at) {
+    const d = chart.data;
+    if (at === undefined) return d.length - 1;
+    return Math.max(0, d.lowerBound(time(at) + 1) - 1);
+  }
+
+  const noFlow = () => fail(`${state.symbol} has no order flow (data imported from a file has none)`);
+
+  function flowBars({ from, to, last = 20 }) {
+    const flow = orderFlow();
+    if (!flow) return noFlow();
+    if (!flow.hasTrades) return fail(`${state.symbol} has an order book but no trades with their side; use view "book"`);
+    const d = chart.data;
+    const n = d.length;
+    let a = from === undefined ? (to === undefined ? n - last : 0) : d.lowerBound(time(from));
+    let b = to === undefined ? n - 1 : d.lowerBound(time(to) + 1) - 1;
+    // Bars before the first trade cannot hold any.
+    a = Math.max(a, 0, barAt(flow.trades.time[0]));
+    b = Math.min(b, n - 1);
+    const head = coverage(flow);
+    const total = b >= a ? flow.summaryOf(a, b) : null;
+    if (!total) return text(`${head}\nno trades in those bars`);
+    const group = Math.ceil((b - a + 1) / 300);
+    const vol = (v) => num(v);
+    const lines = [head, `# total: buy ${vol(total.buy)}, sell ${vol(total.sell)}, delta ${vol(total.delta)}, volume ${vol(total.volume)}, VWAP ${price(total.vwap)}, trades ${total.trades}`];
+    if (group > 1) lines.push(`# ${b - a + 1} bars, merged ${group} at a time (time of the first)`);
+    lines.push('time,buy,sell,delta,volume,vwap,trades');
+    for (let i = a; i <= b; i += group) {
+      const sum = flow.summaryOf(i, Math.min(b, i + group - 1));
+      if (sum) lines.push(`${iso(d.time[i])},${vol(sum.buy)},${vol(sum.sell)},${vol(sum.delta)},${vol(sum.volume)},${price(sum.vwap)},${sum.trades}`);
+    }
+    return text(lines.join('\n'));
+  }
+
+  function flowFootprint({ time: at, ticks }) {
+    const flow = orderFlow();
+    if (!flow) return noFlow();
+    if (!flow.hasTrades) return fail(`${state.symbol} has an order book but no trades with their side; use view "book"`);
+    const d = chart.data;
+    if (!d.length) return fail('no bars');
+    const i = barAt(at);
+    let fp = flow.footprint(i, ticks ?? 1);
+    if (!fp) return fail(`no trades in the bar at ${iso(d.time[i])}\n${coverage(flow)}`);
+    if (ticks === undefined && fp.rows > 40) fp = flow.footprint(i, niceTicks(Math.ceil(fp.rows / 40))) ?? fp;
+    const rowAt = (r) => price(rowPrice(fp.row0 + r, fp.k, fp.tickSize));
+    const flags = findImbalances(fp.bid, fp.ask, { ratio: 3 });
+    const stacks = stackedImbalances(flags, 3).map((run) => `${run.side} ${rowAt(run.from)}–${rowAt(run.to)}`);
+    const ends = [fp.unfinishedHigh && 'high', fp.unfinishedLow && 'low'].filter(Boolean);
+    const lines = [
+      coverage(flow),
+      `# footprint of the bar at ${iso(d.time[i])}: ${fp.rows} rows of ${fp.k} tick${fp.k > 1 ? 's' : ''} (${num(fp.k * fp.tickSize)} each)`,
+      `# buy ${num(fp.buy)}, sell ${num(fp.sell)}, delta ${num(fp.delta)}, volume ${num(fp.volume)}, VWAP ${price(fp.vwap)}, trades ${fp.trades}, point of control ${rowAt(fp.poc)}`,
+      `# stacked imbalances: ${stacks.length ? stacks.join('; ') : 'none'}${ends.length ? `; unfinished auction at the ${ends.join(' and the ')}` : ''}`,
+      'price,bid,ask,delta,imbalance',
+    ];
+    for (let r = fp.rows - 1; r >= 0; r--) {
+      const mark = [flags[r] & BUY_IMBALANCE && 'buy', flags[r] & SELL_IMBALANCE && 'sell'].filter(Boolean).join('+');
+      lines.push(`${rowAt(r)},${num(fp.bid[r])},${num(fp.ask[r])},${num(fp.ask[r] - fp.bid[r])},${mark}`);
+    }
+    return text(lines.join('\n'));
+  }
+
+  function flowBook({ time: at, depth = 10 }) {
+    const flow = orderFlow();
+    if (!flow) return noFlow();
+    if (!flow.hasBook) return fail(`${state.symbol} has no order book, only trades; use view "bars" or "footprint"`);
+    const d = chart.data;
+    if (!d.length) return fail('no bars');
+    const i = barAt(at);
+    const snap = flow.bookOf(i);
+    if (!snap) return fail(`no book by the end of the bar at ${iso(d.time[i])}\n${coverage(flow)}`);
+    const side = (levels) => levels.slice(0, depth).map(([p, size]) => [+price(p), +num(size)]);
+    const bids = side(snap.bids);
+    const asks = side(snap.asks);
+    const sum = (levels) => +num(levels.reduce((acc, [, size]) => acc + size, 0));
+    return text({
+      bar: iso(d.time[i]),
+      snapshot: iso(snap.time),
+      bestBid: bids[0]?.[0] ?? null,
+      bestAsk: asks[0]?.[0] ?? null,
+      spread: bids.length && asks.length ? +price(asks[0][0] - bids[0][0]) : null,
+      sizeShown: { bids: sum(bids), asks: sum(asks) },
+      bids,
+      asks,
+    });
+  }
+
+  function getOrderFlow(input) {
+    if (input.view === 'footprint') return flowFootprint(input);
+    if (input.view === 'book') return flowBook(input);
+    return flowBars(input);
+  }
+
   async function run(name, input = {}) {
     const tool = byName.get(name);
     const handler = handlers[name];

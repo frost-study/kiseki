@@ -105,6 +105,10 @@ export function describeTool(name, input = {}, lang = 'ja') {
       return ja ? `ローソク足を読む${input.last ? `（直近 ${input.last} 本）` : input.visible ? '（表示中）' : ''}` : `Reading bars${input.last ? ` (last ${input.last})` : input.visible ? ' (on screen)' : ''}`;
     case 'get_indicator_values':
       return ja ? `${input.ref ?? ''} の値を読む` : `Reading ${input.ref ?? ''} values`;
+    case 'get_order_flow': {
+      const what = { bars: ja ? '足ごとの売買' : 'buying and selling per bar', footprint: ja ? 'フットプリント' : 'the footprint', book: ja ? '板' : 'the book' }[input.view] ?? '';
+      return ja ? `オーダーフローを読む（${what}）` : `Reading order flow (${what})`;
+    }
     case 'capture_chart':
       return ja ? 'チャートを見る' : 'Looking at the chart';
     case 'set_symbol':

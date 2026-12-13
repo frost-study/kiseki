@@ -38,6 +38,9 @@ tools and the tests; the library itself needs only a browser.
 
 All data in the demo is synthetic: the symbols are fictional and unrelated to any real market.
 
+On your own machine the demo page also has a Claude panel that works the chart on request; [docs/assistant.md](assistant.md)
+explains how to set it up. `KISEKI_CLAUDE=0 npm run dev` serves the files alone.
+
 The screenshots in `docs/` are made by `node tools/screenshots.mjs` (it drives a local Chrome; set `CHROME` if it is elsewhere).
 
 ## Features
@@ -682,6 +685,7 @@ src/
   figures/     charts that are not bar-indexed time series (sparkline, plots composed from marks)
   data/        timeframe aggregation, synthetic data, CSV
   widgets/     embeddable widgets (full chart, summary, price card, price ribbon, heatmap)
+  assistant/   the Claude panel of the demo page and the chart tools it runs
   ui/          entry points of the demo page, the widget gallery and the benchmark
 embed.js       entry point for embedding (loading it registers the <kiseki-…> tags)
 embed.html     page for iframe embedding
@@ -689,8 +693,8 @@ bench.html     benchmark page
 examples/      plugin examples, an example host page, a trade marker example, a page on the single-file build
 docs/          this specification and the screenshots
 test/          unit tests
-tools/         dev server, the single-file bundler, screenshot and benchmark runners, the comparison with other
-               libraries, the in-browser randomized stress test
+tools/         dev server (with the Claude bridge and its MCP server), the single-file bundler, screenshot and
+               benchmark runners, the comparison with other libraries, the in-browser randomized stress test
 dist/          single-file builds, made by `npm run build` (not in the repository)
 ```
 

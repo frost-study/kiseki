@@ -127,6 +127,14 @@ splits every bar into its prices, bid × ask, with diagonal imbalances in bold, 
 delta underneath. The **liquidity heatmap** shows where orders rested over time, with the best bid and ask and the trades
 as bubbles on top. Both stay exact in a replay: nothing from after the cursor shows.
 
+### Ask Claude, and watch it work the chart
+
+On your own machine the demo has a Claude panel beside the chart. Ask in plain words: "switch to 4h and add Bollinger
+Bands and MACD", "draw lines at the swing highs and lows of the last two weeks", "is the buying or the selling stronger in
+this bar?". Claude reads the bars, the indicators and the order flow, works the chart the way you would, and looks at a
+picture of it to check its work, while you watch. It runs through [Claude Code](https://code.claude.com), on your Claude
+plan or with an API key, and it has no tools but the chart's. See [Asking Claude from the chart](docs/assistant.md).
+
 ## What is in the box
 
 - **12 chart types**: candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns,
@@ -145,6 +153,7 @@ as bubbles on top. Both stay exact in a replay: nothing from after the cursor sh
 - Multiple panes, log and percent scales, light and dark themes, three candle color schemes, CSV import by drag and drop,
   image export, automatic saving of settings and drawings
 - **Type definitions** for the whole public API, and an **English and Japanese** UI
+- **Claude** beside the chart in the local demo, working it on request
 
 ## Using it
 
@@ -208,6 +217,7 @@ The [specification](docs/specification.md) covers everything in detail:
 | [Design](docs/specification.md#design) | The "paper and ink" look and the reasons behind the colors |
 | [Controls](docs/specification.md#controls) | Mouse, touch and keyboard |
 | [Project layout](docs/specification.md#project-layout) and [testing](docs/specification.md#testing) | Where things are and how they are checked |
+| [Asking Claude from the chart](docs/assistant.md) | Setting it up with a Claude plan or an API key, what Claude can do on the chart, how it works and how it is kept local |
 
 Working pages are in [examples/](examples/): [plugins](examples/plugins.js), [trade markers](examples/trades.html),
 [figures](examples/figures.html), [widgets on a hostile page](examples/embed-host.html) and

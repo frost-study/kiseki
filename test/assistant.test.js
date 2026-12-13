@@ -18,6 +18,8 @@ import { indicators } from '../src/core/Registry.js';
 import { timeZone } from '../src/core/timezone.js';
 import { DemoFeed } from '../src/data/feed.js';
 import { DrawingManager } from '../src/drawings/DrawingManager.js';
+import { OrderBook } from '../src/orderflow/OrderBook.js';
+import { TradeTape } from '../src/orderflow/TradeTape.js';
 import { Indicator } from '../src/indicators/Indicator.js';
 import { createClaudeBridge, lineReader, normalizeResult, parseEnvFile } from '../tools/claude-bridge.mjs';
 
@@ -284,6 +286,59 @@ test('assistant actions: price lines, view, scale, display', async () => {
   assert.match(textOf(await actions.run('set_symbol', { symbol: 'NOPE' })), /no symbol NOPE/);
   assert.match(textOf(await actions.run('replay', { action: 'play' })), /no replay is on/);
   assert.match(textOf(await actions.run('compare', { symbol: 'FABLE' })), /cannot add comparisons/);
+});
+
+test('assistant actions: order flow per bar, as a footprint, and the book, never past the replay', async () => {
+  const { actions, widget, chart } = fakeWidget();
+  const last = T0 + 299 * HOUR;
+  const MIN = 60_000;
+  // Bar 298 has two trades; the last bar has 105.00 bought 10, 105.01 bought 30, 105.00 sold 2, 104.99 sold 8.
+  const trades = TradeTape.from([
+    { time: last - 30 * MIN, price: 104.5, size: 4, side: 'buy' },
+    { time: last - 20 * MIN, price: 104.6, size: 1, side: 'sell' },
+    { time: last + 1 * MIN, price: 105.0, size: 10, side: 'buy' },
+    { time: last + 2 * MIN, price: 105.01, size: 30, side: 'buy' },
+    { time: last + 3 * MIN, price: 105.0, size: 2, side: 'sell' },
+    { time: last + 4 * MIN, price: 104.99, size: 8, side: 'sell' },
+  ]);
+  const book = OrderBook.from([{ time: last + 3 * MIN, bids: [[104.98, 7], [104.99, 5]], asks: [[105.02, 9], [105.01, 4]] }]);
+  widget.feed.orderFlow = (id) => (id === 'FABLE' ? { trades, book, tickSize: 0.01 } : null);
+  assert.equal(actions.snapshot().orderFlow, 'recent hours: get_order_flow');
+
+  const bars = textOf(await actions.run('get_order_flow', { view: 'bars', last: 3 })).split('\n');
+  assert.match(bars[0], /^# order flow: trades from 2026-11-14T19:30:00\+09:00 to 2026-11-14T20:04:00\+09:00; book from/);
+  assert.equal(bars[1], '# total: buy 44, sell 11, delta 33, volume 55, VWAP 104.96, trades 6');
+  assert.equal(bars[2], 'time,buy,sell,delta,volume,vwap,trades');
+  assert.deepEqual(bars.slice(3), ['2026-11-14T19:00:00+09:00,4,1,3,5,104.52,2', '2026-11-14T20:00:00+09:00,40,10,30,50,105.00,4'], 'bars without trades are left out');
+
+  const fp = textOf(await actions.run('get_order_flow', { view: 'footprint' })).split('\n');
+  assert.equal(fp[1], '# footprint of the bar at 2026-11-14T20:00:00+09:00: 3 rows of 1 tick (0.01 each)');
+  assert.equal(fp[2], '# buy 40, sell 10, delta 30, volume 50, VWAP 105.00, trades 4, point of control 105.01');
+  assert.equal(fp[3], '# stacked imbalances: none');
+  assert.deepEqual(fp.slice(4), ['price,bid,ask,delta,imbalance', '105.01,0,30,30,buy', '105.00,2,10,8,', '104.99,8,0,-8,'], 'highest price first; 30 bought at 105.01 is over 3 × the 2 sold one tick lower');
+  const coarse = textOf(await actions.run('get_order_flow', { view: 'footprint', ticks: 5 })).split('\n');
+  assert.match(coarse[1], /1 rows of 5 ticks \(0\.05 each\)/);
+  assert.match(textOf(await actions.run('get_order_flow', { view: 'footprint', time: '2026-11-14T12:30' })), /no trades in the bar at 2026-11-14T12:00:00\+09:00/);
+
+  const ob = JSON.parse(textOf(await actions.run('get_order_flow', { view: 'book', depth: 1 })));
+  assert.deepEqual(ob, { bar: '2026-11-14T20:00:00+09:00', snapshot: '2026-11-14T20:03:00+09:00', bestBid: 104.99, bestAsk: 105.01, spread: 0.02, sizeShown: { bids: 5, asks: 4 }, bids: [[104.99, 5]], asks: [[105.01, 4]] });
+  assert.match(textOf(await actions.run('get_order_flow', { view: 'book', time: '2026-11-14T19:10' })), /no book by the end of the bar at 2026-11-14T19:00/);
+
+  // A replay standing at 20:02:30 has seen the first two trades of the last bar, and not the book of 20:03.
+  chart.orderflow = { until: last + 2.5 * MIN };
+  const early = textOf(await actions.run('get_order_flow', { view: 'footprint' })).split('\n');
+  assert.match(early[0], /trades from .* to 2026-11-14T20:02:00\+09:00; book none yet at this point of the replay/);
+  assert.equal(early[2], '# buy 40, sell 0, delta 40, volume 40, VWAP 105.01, trades 2, point of control 105.01');
+  chart.orderflow = { until: Infinity };
+
+  // Order flow a host put on the chart itself is read when the feed has none.
+  widget.feed.orderFlow = undefined; // a feed without order flow
+  assert.equal(actions.snapshot().orderFlow, undefined);
+  assert.match(textOf(await actions.run('get_order_flow', { view: 'bars' })), /FABLE has no order flow/);
+  chart.orderflow = { hasTrades: true, hasBook: false, until: Infinity, trades, summaryOf: () => ({ buy: 1, sell: 2, delta: -1, volume: 3, vwap: 100, trades: 2 }) };
+  assert.match(textOf(await actions.run('get_order_flow', { view: 'bars', last: 1 })), /# total: buy 1, sell 2, delta -1/);
+  assert.match(textOf(await actions.run('get_order_flow', { view: 'book' })), /no order book, only trades/);
+  assert.ok((await actions.run('get_order_flow', { view: 'tape' })).isError);
 });
 
 /* ───────────── Panel helpers ───────────── */

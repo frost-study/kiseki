@@ -1,8 +1,8 @@
 # Asking Claude from the chart
 
 When the demo runs on your own machine (`npm run dev`), a Claude panel sits beside the chart. You write what you want in
-plain words; Claude reads the chart, works it the way you would (symbol, timeframe, indicators, drawings, the view, replay)
-and answers in the panel. Every change happens on the chart in front of you, and drawings can be taken back with undo.
+plain words; Claude reads the chart and its order flow, works it the way you would (symbol, timeframe, indicators,
+drawings, the view, replay) and answers in the panel. Every change happens on the chart in front of you, and drawings can be taken back with undo.
 
 - [Setting it up](#setting-it-up) · [Subscription](#subscription) · [Pay as you go](#pay-as-you-go)
 - [Using it](#using-it)
@@ -98,7 +98,7 @@ go both ways as ISO 8601 in the chart's time zone.
 | `get_bars`: OHLCV as CSV (up to 500 rows; longer ranges are merged into groups of bars) | `add_indicator`, `update_indicator`, `remove_indicator` |
 | `get_indicator_values`: an indicator's plotted values | `add_drawing`, `remove_drawing` (trend lines, rays, levels, rectangles, Fibonacci…) |
 | `capture_chart`: a picture of the chart as it is on screen | `add_price_line`, `remove_price_line` |
-| | `set_view` (a time range, the last N bars, a moment, fit all), `set_price_scale` (linear, log, percent, auto) |
+| `get_order_flow`: buying and selling per bar, a bar's footprint (with imbalances), the order book (the last hours of trading) | `set_view` (a time range, the last N bars, a moment, fit all), `set_price_scale` (linear, log, percent, auto) |
 | | `set_display` (theme, language, time zone, live updates, sample trades), `compare`, `replay` |
 
 The tools are defined once in `src/assistant/schema.js` and carried out in the page by `src/assistant/actions.js`, through
