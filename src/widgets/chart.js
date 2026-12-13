@@ -188,6 +188,7 @@ export function createChartWidget(container, options = {}) {
     // Raw ticks have no OHLC, so show them with a line-style type.
     chart.setType(isRawTicks() ? state.tickType : state.type);
     chart.setSymbol({ name: sym.id, description: t(sym.description), precision: sym.precision }, tf.label);
+    syncOrderFlow();
     if (player) {
       // A timeframe switch during a replay: the same moment, on the new bars.
       const at = player.time;
@@ -234,9 +235,34 @@ export function createChartWidget(container, options = {}) {
   function setType(id) {
     if (isRawTicks()) state.tickType = id;
     else state.type = id;
+    const before = chart.type;
     chart.setType(id);
+    syncOrderFlow();
+    // A footprint prints numbers inside each bar, so it needs wide bars: zoom in on the latest ones when they are narrower.
+    if (id === 'footprint' && before !== id && chart.timeScale.barSpacing < 60 && chart.data.length) {
+      chart.animateView({ barSpacing: Math.min(chart.timeScale.maxSpacing, 100), rightIndex: chart.data.length + 0.5 });
+    }
     renderTop();
     save();
+  }
+
+  /* ───────────── Order flow ───────────── */
+
+  // The trades with their side and the book, for the chart types that draw from them (footprint, liquidity
+  // heatmap). Loaded from the feed when such a type is shown; order flow the host set itself is left alone
+  // when the feed has none to offer.
+  let flowSymbol = null;
+
+  function syncOrderFlow() {
+    if (typeof feed.orderFlow !== 'function') return;
+    const wanted = !!seriesTypes.get(chart.type).orderflow;
+    if (wanted && flowSymbol !== state.symbol) {
+      chart.orderflow.set(feed.orderFlow(state.symbol) ?? {});
+      flowSymbol = state.symbol;
+    } else if (!wanted && flowSymbol !== null && flowSymbol !== state.symbol) {
+      chart.orderflow.clear();
+      flowSymbol = null;
+    }
   }
 
   function setLive(on) {

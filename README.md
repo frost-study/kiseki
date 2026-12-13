@@ -118,14 +118,25 @@ indicators.register({
 Entries and exits land on the bar that contains their time, at their exact price, with the result of each round trip.
 The same list stays right on every timeframe, and price lines for a stop, a target or an alert can be dragged.
 
+### Inside the bar: footprint and the order book
+
+<img src="docs/footprint.png" alt="Footprint: bid × ask at every price of each 1-minute bar, imbalances in bold, the POC outlined" width="49%"> <img src="docs/liquidity.png" alt="Liquidity heatmap: resting orders over time, the best bid and ask, trades as bubbles" width="49%">
+
+Give the chart trades with their side and snapshots of the order book, and two more chart types open up. The **footprint**
+splits every bar into its prices, bid × ask, with diagonal imbalances in bold, stacked ones marked, the POC outlined and the
+delta underneath. The **liquidity heatmap** shows where orders rested over time, with the best bid and ask and the trades
+as bubbles on top. Both stay exact in a replay: nothing from after the cursor shows.
+
 ## What is in the box
 
-- **10 chart types**: candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns
+- **12 chart types**: candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns,
+  footprint, liquidity heatmap
 - **16 timeframes**: raw ticks, tick bars, seconds, and 1 minute to monthly
 - **16 indicators**: SMA, EMA, WMA, Bollinger Bands, VWAP, Ichimoku, Parabolic SAR, RSI, MACD, Stochastic, ATR, OBV,
   volume, volume profile, volume bubbles and a volume heatmap
 - **9 drawing tools** with undo and redo: trend line, ray, extended line, horizontal and vertical lines, rectangle,
   parallel channel, Fibonacci retracement, measure
+- **Order flow**: trades with their side and the order book over time, behind the footprint and the liquidity heatmap
 - **Replay**, **trade markers**, **draggable price lines**, **markers on bars**
 - **Comparison** of symbols, rebased to where the view begins
 - **Time zones**: any IANA zone, summer time included, with daily and longer bars cut by that zone's calendar
@@ -190,7 +201,7 @@ The [specification](docs/specification.md) covers everything in detail:
 | | |
 |---|---|
 | [Embedding in a web page](docs/specification.md#embedding-in-a-web-page) | The five widgets, their attributes, linking, iframes, the single-file build and the types |
-| [Using the engine directly](docs/specification.md#using-the-engine-directly) | `Chart`, replay, history on demand, comparison, time zones, trade markers, price lines, markers |
+| [Using the engine directly](docs/specification.md#using-the-engine-directly) | `Chart`, replay, history on demand, comparison, time zones, trade markers, price lines, markers, order flow |
 | [Figures](docs/specification.md#figures) | Sparklines, composed plots, donuts and treemaps |
 | [Extending](docs/specification.md#extending) | Indicators, chart types, drawing tools, translations, data feeds |
 | [Built for millions of points](docs/specification.md#built-for-millions-of-points) | How it stays fast, the benchmark and the comparison with other libraries |

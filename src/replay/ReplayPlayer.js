@@ -13,7 +13,8 @@ import { Replay } from './Replay.js';
  * While it plays, the chart is fed exactly the way a live feed feeds it (`append` for a new bar, `update` for
  * the forming one), so indicators are calculated incrementally and everything drawn on the chart keeps
  * working. `chart.trades` and `chart.markers` are cut at the replay's horizon: a fill appears when its time
- * comes, and a round trip stays an open position until its exit happens.
+ * comes, and a round trip stays an open position until its exit happens. So is `chart.orderflow`: the footprint of
+ * the forming bar holds only the trades that had happened, and the book is the one that stood at the moment.
  *
  * Events: 'time' ({ time, position, length }) after every move · 'state' (playing) · 'end'
  */
@@ -25,7 +26,7 @@ export class ReplayPlayer extends EventEmitter {
    * @param {object|string|null} [opts.timeframe] bars to build; null replays the rows as they are
    * @param {number|object} [opts.utcOffset] time zone daily and longer bars are cut by; defaults to the chart's
    * @param {number} [opts.speed=1] bars per second while playing
-   * @param {boolean} [opts.markers=true] cut chart.trades and chart.markers at the horizon
+   * @param {boolean} [opts.markers=true] cut chart.trades, chart.markers and chart.orderflow at the horizon
    */
   constructor(chart, { sources, timeframe = null, utcOffset = chart.zone ?? chart.utcOffset ?? 0, speed = 1, markers = true } = {}) {
     super();
@@ -122,7 +123,7 @@ export class ReplayPlayer extends EventEmitter {
   #attach() {
     const chart = this.chart;
     if (!this.#attached) {
-      this.#before = { data: chart.data, tradesUntil: chart.trades?.until, markersUntil: chart.markers?.until };
+      this.#before = { data: chart.data, tradesUntil: chart.trades?.until, markersUntil: chart.markers?.until, flowUntil: chart.orderflow?.until };
       this.#attached = true;
     }
     chart.setData(this.replay.data, { keepZoom: true });
@@ -141,6 +142,7 @@ export class ReplayPlayer extends EventEmitter {
     const horizon = this.replay.horizon;
     if (this.chart.trades) this.chart.trades.until = horizon;
     if (this.chart.markers) this.chart.markers.until = horizon;
+    if (this.chart.orderflow) this.chart.orderflow.until = horizon;
   }
 
   #finish() {
@@ -237,6 +239,7 @@ export class ReplayPlayer extends EventEmitter {
     if (this.cutMarkers) {
       if (chart.trades) chart.trades.until = before.tradesUntil ?? Infinity;
       if (chart.markers) chart.markers.until = before.markersUntil ?? Infinity;
+      if (chart.orderflow) chart.orderflow.until = before.flowUntil ?? Infinity;
     }
     if (restore && before.data) {
       // Keep looking at the moment the replay had reached.

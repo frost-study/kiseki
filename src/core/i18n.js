@@ -32,6 +32,7 @@ const messages = {
     'L': '安',
     'C': '終',
     'Price': '価格',
+    'Vol': '出来高',
     'Size': '数量',
     'Total': '計',
     'Cell': 'マス',
@@ -55,6 +56,12 @@ const messages = {
     'Area': 'エリア',
     'Baseline': 'ベースライン',
     'Columns': 'カラム',
+    'Footprint': 'フットプリント',
+    'Liquidity heatmap': '板ヒートマップ',
+
+    // ── Order flow ──
+    'Bid': '買気配',
+    'Ask': '売気配',
 
     // ── Indicators ──
     'indicator': 'インジケーター',

@@ -9,7 +9,8 @@ For what it is and a first try, see the [README](../README.md).
 - [Embedding in a web page](#embedding-in-a-web-page) · [One file, and types](#one-file-and-types)
 - [Using the engine directly](#using-the-engine-directly) · [Replay](#replay) · [History on demand](#history-on-demand) ·
   [Comparing symbols](#comparing-symbols) · [Time zones](#time-zones) ·
-  [Trade markers and price lines](#trade-markers-and-price-lines) · [Markers on bars](#markers-on-bars)
+  [Trade markers and price lines](#trade-markers-and-price-lines) · [Markers on bars](#markers-on-bars) ·
+  [Order flow](#order-flow)
 - [Figures](#figures)
 - [Extending](#extending) · [Indicators](#indicators) · [Chart types](#chart-types) · [Drawing tools](#drawing-tools) ·
   [Translations](#translations) · [Connecting data](#connecting-data)
@@ -41,13 +42,16 @@ The screenshots in `docs/` are made by `node tools/screenshots.mjs` (it drives a
 
 ## Features
 
-- **10 chart types** — candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns
+- **12 chart types** — candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns,
+  footprint, liquidity heatmap
 - **16 timeframes** — raw ticks, 10 / 100 / 1000-tick bars, 1 / 5 / 15 seconds, 1 minute to monthly
 - **16 indicators** — SMA, EMA, WMA, Bollinger Bands, VWAP, Ichimoku, Parabolic SAR, volume, volume profile, volume bubbles,
   volume heatmap, RSI, MACD, Stochastic, ATR, OBV
 - **9 drawing tools** — trend line, ray, extended line, horizontal / vertical line, rectangle, parallel channel,
   Fibonacci retracement, measure
 - **Replay** — pick a moment and the chart ends there; play on tick by tick at any speed, or step bar by bar, forward and back
+- **Order flow** — a footprint (bid × ask at every price inside each bar, with imbalances, POC and delta) and a liquidity
+  heatmap (the order book over time, with the best bid and ask and the trades as bubbles), from trades and book snapshots
 - **Trade markers** — entries and exits at their exact time and price, with the result of each round trip, plus price lines
   for levels such as an average cost, which can be made draggable (a stop, a target, an alert)
 - **Comparison** — other symbols overlaid on the main series, rebased to where the view begins
@@ -151,7 +155,7 @@ Display options for small, embedded views: `legend` `priceAxis` `timeAxis` `grid
 
 Main API: `setData` `update` `append` `prepend` `setHistoryLoader` `setType` `addIndicator` `removeIndicator` `updateIndicator`
 `addComparison` `setTheme` `setTimeZone` `setScaleMode` `showLastBars` `setVisibleTimeRange` `scrollToTime` `fitContent`
-`scrollToRealtime` `trades` `markers` `drawings` `addPriceLine` `removePriceLine` `toCanvas` `serialize` `restore` `on(event, fn)`
+`scrollToRealtime` `trades` `markers` `orderflow` `drawings` `addPriceLine` `removePriceLine` `toCanvas` `serialize` `restore` `on(event, fn)`
 
 ### Replay
 
@@ -183,7 +187,8 @@ replay.advanceTo(later, { append: (bar) => onNewBar(bar), update: (bar) => onCha
   indicators are calculated incrementally and nothing else needs to know a replay is on.
 - **Your trades appear when they happened.** `chart.trades` and `chart.markers` are cut at the replay's horizon: a fill shows
   up when its time comes, and a round trip stays an open position until its exit. (`chart.trades.until = time` does the
-  same by hand; `tradesBefore(list, time)` filters a list of your own.)
+  same by hand; `tradesBefore(list, time)` filters a list of your own.) `chart.orderflow` is cut the same way, so a
+  footprint or the book never shows what had not traded or been quoted yet.
 - **Pace** is in bars per second, so every timeframe plays at a watchable speed; a lull longer than a bar (a night, a
   weekend) costs one bar's time. `player.tick(dt)` advances by hand for hosts with their own clock.
 
@@ -293,6 +298,88 @@ chart.on('marker:hover', (hit) => showHint(hit));              // null when the 
 - A marker lands on the bar that contains its `time`, so the same list stays right on every timeframe.
 - Hover and click are hit-tested within 14 px of a marker's centre; the chart draws no tooltip, the host decides what to show.
 - Also: `add(item)` `remove(idOrItem)` `clear()` `visible` `items` `count`.
+
+### Order flow
+
+`chart.orderflow` holds what happened inside the bars: every trade with the side that took the other's order, and the order
+book over time. Two chart types draw from it, `footprint` and `liquidity` (the liquidity heatmap). Neither depends on the
+timeframe: a trade belongs to the bar whose time span holds it, and a book snapshot stands until the next one.
+
+```js
+chart.orderflow.set({
+  // or a TradeTape; side 'buy' | 'sell' (also 1 / -1, 'ask' / 'bid'); without one, the tick rule decides
+  trades: [{ time: 1764031020150, price: 3833, size: 200, side: 'buy' } /* … */],
+  // or an OrderBook; each side a list of [price, size], in any order
+  book: [{ time: 1764031020000, bids: [[3832, 900], [3831, 1400]], asks: [[3833, 700], [3834, 2600]] } /* … */],
+  tickSize: 1,                                   // default: one unit of the symbol's last decimal
+});
+chart.setType('footprint');                      // or 'liquidity'
+
+chart.orderflow.addTrade({ time, price, size, side: 'sell' });   // live
+chart.orderflow.addSnapshot({ time, bids, asks });
+
+chart.orderflow.footprint(i);   // bar i: { row0, rows, bid, ask, buy, sell, delta, volume, vwap, poc, unfinishedHigh, unfinishedLow, … }
+chart.orderflow.summary(i);     // { buy, sell, volume, delta, vwap, trades }; summaryOf(i0, i1) for a range of bars
+chart.orderflow.bookOf(i);      // { time, bids, asks }: the book as bar i left it
+```
+
+- **Storage.** `TradeTape` and `OrderBook` are columnar like `BarData` (typed arrays; a bar's trades are one binary search
+  away), so millions of trades and hours of one-second snapshots cost no GC pressure. A host can also keep appending to the
+  tape and book it passed in; the chart reads them on every frame. Footprints and totals are kept per bar and worked out
+  again only when that bar's trades change.
+- **Sides.** In a row, `bid` is what sold into the bid and `ask` what bought from the ask. A trade without a side is
+  classified by the tick rule (above the previous trade a buy, below it a sell, at the same price as before); the side the
+  exchange reports is better when the feed has it.
+- **No look-ahead.** `chart.orderflow.until` hides trades and snapshots from that time on; a replay sets it to its horizon.
+- **In the chart widget**, choosing Footprint or Liquidity heatmap loads `feed.orderFlow(symbol)` (see
+  [Connecting data](#connecting-data)); without it the types fall back to candles and a price line.
+
+![Footprint](footprint.png)
+
+**Footprint.** Each bar opened up into its prices.
+
+- Zoomed in, every row prints `bid × ask`; `mode: 'delta'` prints ask − bid and `'volume'` their sum. The font shrinks to as
+  little as 8 px to fit, and a bar whose numbers still do not fit stays as cells. Choosing the type zooms in so they fit,
+  and bars may be up to 160 px wide (a chart type can raise the 80 px limit with `static maxSpacing`).
+- Rows are one tick tall, or k ticks when that is too small to read (k from 1, 2, 5, 10, 20, 25, 50, …; `rowTicks` fixes
+  it). They are pinned to the tick grid, centred on multiples of k ticks, so a price stays in the same row while you zoom
+  and scroll.
+- Cells are shaded by the row's volume against the bar's busiest row (six steps), in the up color where buying was larger
+  and the down color where selling was; `cells: 'volume'` uses the heat color, `'none'` leaves them plain.
+- **Diagonal imbalances** are printed in bold, in the color of the side that won. Buying at a price is compared with the
+  selling one row lower, and selling with the buying one row higher, because that is where the other side's market order
+  would have traded at that moment: `ask[r] ≥ ratio × bid[r − 1]` and `bid[r] ≥ ratio × ask[r + 1]`. `ratio` is 3 (300 %),
+  `minImbalance` the least volume that counts. A row with nothing on the other side counts; the bar's top row is never a
+  sell imbalance and its bottom row never a buy one, having no row to compare with. Three or more in a row (`stacked`) are
+  marked by a bar along the right edge of the bar.
+- The **POC**, the row with the most volume, is outlined. An **unfinished auction**, where both sides traded at the bar's
+  high or low, gets a dashed line there. The bar's delta and volume are written under it, and a thin candle along its left
+  edge keeps the open, high, low and close in view.
+- Narrower bars become shaded cells; narrower still, or bars without trades, are candles.
+
+![Liquidity heatmap](liquidity.png)
+
+**Liquidity heatmap.** The order book over time, with the trades on top.
+
+- Columns follow the bars (several bars per column when they are narrow) and rows are a price step: the book's own level
+  spacing, made coarser as you zoom out. A column shows the average resting size across its time, sampled at a few
+  evenly spaced moments, each the snapshot in effect then. Shading runs up to the 98th percentile of the visible cells
+  (`ceiling`), so one huge order does not wash out everything else.
+- The best bid and ask run through it as steps. Trades are bubbles at their VWAP, their area by volume and split into the
+  buying and the selling share; groups of bars share a bubble when bars are narrow. The book as it stands at the right
+  edge of the view is drawn as a profile along the right edge. Without a book, the price is the trades' line.
+- `palette: 'thermal'` runs from dark blue through teal to gold on Ink, and from paper through blue to dark brown on Paper.
+  Each step is lighter than the one before on Ink (darker on Paper), so more always reads as more, even in grey. `'ink'`
+  is the theme's single heat hue. `curve: 'linear'` makes walls stand out; `'sqrt'` brings out thin liquidity too.
+- Other options: `price` `'bbo'` | `'trades'` | `'both'`, `bubbles`, `bubbleSize`, `bubbleMin`, `profile`, `profileWidth`.
+
+The building blocks are exported for views of your own: `TradeTape`, `OrderBook`, `OrderFlow`, `computeFootprint`,
+`findImbalances`, `stackedImbalances`, `rowSpan`, `rowPrice`, `computeDepthGrid`, `heatColors`.
+
+**Demo data.** The demo feed serves the last 8 hours of trading as trades with a side, and the last 2 hours as book
+snapshots, one a second with 40 levels a side. Both are synthetic: sides follow the tick rule with runs, and resting sizes
+follow a slowly drifting field with a few larger walls that are pulled when the price comes near. The live feed keeps
+adding to both.
 
 ## Figures
 
@@ -419,6 +506,9 @@ class DotSeries extends Series {
 seriesTypes.register(DotSeries);
 ```
 
+A type with `static orderflow = true` draws from `chart.orderflow`, and the chart widget loads the feed's order flow while
+it is shown; `static maxSpacing` lets bars grow wider than 80 px.
+
 ### Drawing tools
 
 Give the number of points, how to draw, and how to hit-test. Points are stored as time and price, so drawings stay in place
@@ -456,9 +546,10 @@ t('{n} drawings removed', { n: 3 });           // → '3 件の描画を削除�
 The chart knows nothing about where data comes from. Provide an object shaped like the demo feed in
 [src/data/feed.js](../src/data/feed.js) — `symbols`, `symbol(id)`, `timeframes(id)`, `history(id, tf)` and
 `subscribe(id, tf, onBar, history)` — and pass it to `setFeed()` to switch to real data.
-Two more methods are optional: `older(id, tf, before, count)` serves history in pages as the user scrolls back, and
+Three more methods are optional: `older(id, tf, before, count)` serves history in pages as the user scrolls back, and
 `replaySources(id, tf)` returns the finest data there is (coarse old bars first, ticks last) so that a replay runs tick by
-tick; without it the widget replays the bars it has. The `Feed` type in [src/index.d.ts](../src/index.d.ts) spells it out.
+tick; without it the widget replays the bars it has. `orderFlow(id)` returns `{ trades, book, tickSize }` (see
+[Order flow](#order-flow)) for the footprint and the liquidity heatmap. The `Feed` type in [src/index.d.ts](../src/index.d.ts) spells it out.
 
 ## Built for millions of points
 
@@ -555,6 +646,9 @@ The look is "paper and ink", tuned to stay comfortable over long sessions. Color
 - **Indicator colors** — the palette order was validated so that neighbouring colors stay distinguishable regardless of
   color vision and keep at least 3:1 contrast with the background
 - **Single-hue heatmap** — rainbow scales make order hard to read, so volume is shown as one hue getting darker
+- **The order book's heatmap** — a book spans far more than traded volume, so its default scale moves through a few hues to
+  separate the levels, but its lightness only ever rises (on Ink) or falls (on Paper), so the order still reads in grey and
+  under color-vision deficiencies; the single-hue scale is one option away
 - **System sans-serif for text, monospaced digits** — columns line up and prices are easy to scan
 
 ## Controls
@@ -583,6 +677,7 @@ src/
   drawings/    drawing tools
   trades/      trade markers (entries and exits at their exact time and price)
   markers/     markers on bars (pins, dividends, events)
+  orderflow/   trades with their side and the order book over time; footprint and depth grid calculations
   replay/      the past as it was: the replay engine and the player that drives a chart with it
   figures/     charts that are not bar-indexed time series (sparkline, plots composed from marks)
   data/        timeframe aggregation, synthetic data, CSV
@@ -605,6 +700,9 @@ dist/          single-file builds, made by `npm run build` (not in the repositor
   check for every indicator that bar-by-bar incremental results equal a full recalculation, and that values match
   independently written naive implementations. For the replay they check that it never looks ahead, that seeking and
   stepping agree, and that it ends on exactly what `resample()` gives; for time zones, the days on which the clocks change.
+  For order flow they check footprint sums, rows that keep their prices, diagonal and stacked imbalances, the book grid's
+  averages, that nothing from after a replay's horizon is shown, and that the demo's trades and book agree with each other
+  (the best bid and ask always around the last trade).
   The type definitions and the single-file builds are checked against what the modules really export.
 - **Randomized stress test** — with the demo page open, run
   `(await import('/tools/fuzz.browser.js')).run({ steps: 500, seed: 1 })` in the console. It calls the public API in random order

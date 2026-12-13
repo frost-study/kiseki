@@ -132,8 +132,9 @@ export interface SymbolInfo {
 }
 
 /**
- * Where data comes from. `older` and `replaySources` are optional: with `older` the chart loads earlier history when
- * the view nears the first bar, and with `replaySources` a replay is exact down to the finest data there is.
+ * Where data comes from. `older`, `replaySources` and `orderFlow` are optional: with `older` the chart loads earlier
+ * history when the view nears the first bar, with `replaySources` a replay is exact down to the finest data there
+ * is, and with `orderFlow` the footprint and liquidity heatmap have trades and a book to draw.
  */
 export interface Feed {
   symbols: SymbolInfo[];
@@ -147,11 +148,24 @@ export interface Feed {
   older?(id: string, tf: string, before: Time, count: number): BarData | Bar[] | Promise<BarData | Bar[]>;
   /** The finest data there is, in time order (coarse old data first), for replaying tick by tick. */
   replaySources?(id: string, tf: string): BarData[] | Promise<BarData[]>;
+  /** Trades with their aggressor side and the order book over time (null when there are none). */
+  orderFlow?(id: string): OrderFlowInput | null;
 }
 
 export const DEMO_SYMBOLS: SymbolInfo[];
 export class DemoFeed implements Feed {
-  constructor(options?: { utcOffset?: Zone; ticks?: number; fineDays?: number; page?: number });
+  constructor(options?: {
+    utcOffset?: Zone;
+    ticks?: number;
+    fineDays?: number;
+    page?: number;
+    /** Hours of trading `orderFlow()` serves trades for (8). */
+    flowHours?: number;
+    /** Hours of trading it synthesizes a book for (2). */
+    bookHours?: number;
+    /** ms between book snapshots (1000). */
+    bookInterval?: number;
+  });
   symbols: SymbolInfo[];
   symbol(id: string): SymbolInfo | undefined;
   timeframes(id: string): string[];
@@ -159,6 +173,8 @@ export class DemoFeed implements Feed {
   subscribe(id: string, tf: string, onBar: (bar: Bar, isNew: boolean) => void, history: BarData): () => void;
   older(id: string, tf: string, before: Time, count: number): Promise<BarData>;
   replaySources(id: string, tf: string): BarData[];
+  /** Synthetic trades and book for the last hours of trading; the live feed keeps appending to them. */
+  orderFlow(id: string): { trades: TradeTape; book: OrderBook; tickSize: number } | null;
 }
 
 export function sampleTrades(
@@ -366,6 +382,10 @@ export class Series {
   static icon: string;
   static defaults: Record<string, any>;
   static ohlc: boolean;
+  /** Draws from chart.orderflow: the chart widget loads the feed's order flow while this type is shown. */
+  static orderflow?: boolean;
+  /** The widest bars may be, in CSS px (80 when not set). */
+  static maxSpacing?: number;
   constructor(options?: Record<string, any>);
   options: Record<string, any>;
   data: BarData;
@@ -657,6 +677,183 @@ export interface BarMarkers {
   clear(): void;
 }
 
+/* ───────────── Order flow ───────────── */
+
+/** A trade's side: the buyer took the ask (+1) or the seller hit the bid (−1). */
+export type AggressorSide = 1 | -1 | 'buy' | 'sell' | 'ask' | 'bid';
+
+export interface TradeInputRow {
+  time: Time;
+  price: number;
+  size?: number;
+  qty?: number;
+  volume?: number;
+  /** Without one, the tick rule decides (up = buy, down = sell, unchanged = as before). */
+  side?: AggressorSide;
+}
+
+/** The trades in time order, columnar. `side` is +1 for a buy and −1 for a sell. */
+export class TradeTape {
+  constructor(capacity?: number);
+  static from(rows: TradeInputRow[]): TradeTape;
+  /** From ticks (or any bars: the close is the price), with their sides or by the tick rule. */
+  static fromTicks(ticks: BarData, from?: number, to?: number, sides?: ArrayLike<number> | null): TradeTape;
+  length: number;
+  capacity: number;
+  time: Float64Array;
+  price: Float64Array;
+  size: Float64Array;
+  side: Int8Array;
+  readonly lastTime: Time;
+  push(time: Time, price: number, size: number, side?: AggressorSide | 0): void;
+  /** Index of the first trade at or after `t`. */
+  lowerBound(t: Time): number;
+  trade(i: number): { time: Time; price: number; size: number; side: 'buy' | 'sell' };
+  slice(from?: number, to?: number): TradeTape;
+}
+/** 1 for a buy, −1 for a sell, 0 when unknown. */
+export function sideOf(side: unknown): 1 | -1 | 0;
+
+/** A price level: `[price, size]` or `{ price, size }`. */
+export type BookLevel = [number, number] | { price: number; size: number };
+
+export interface BookSnapshotInput {
+  time: Time;
+  bids: BookLevel[];
+  asks: BookLevel[];
+}
+
+/** The order book over time: depth snapshots, each standing until the next. */
+export class OrderBook {
+  constructor(capacity?: number);
+  static from(snapshots: BookSnapshotInput[]): OrderBook;
+  length: number;
+  levels: number;
+  time: Float64Array;
+  bestBid: Float64Array;
+  bestAsk: Float64Array;
+  start: Uint32Array;
+  bidCount: Uint32Array;
+  askCount: Uint32Array;
+  price: Float64Array;
+  size: Float32Array;
+  readonly lastTime: Time;
+  /** Typical spacing between neighbouring levels. */
+  readonly levelStep: number;
+  /** Adds a snapshot (one at the same time replaces the last); returns its index, or −1 when it is older. */
+  push(time: Time, bids: BookLevel[], asks: BookLevel[]): number;
+  lowerBound(t: Time): number;
+  /** The snapshot in effect at a time (−1 before the first). */
+  at(t: Time): number;
+  /** Snapshot k: bids from the best down, asks from the best up. */
+  snapshot(k: number): { time: Time; bids: [number, number][]; asks: [number, number][] } | null;
+}
+
+export interface OrderFlowInput {
+  trades?: TradeTape | TradeInputRow[] | null;
+  book?: OrderBook | BookSnapshotInput[] | null;
+  tickSize?: number | null;
+}
+
+export interface Footprint {
+  k: number;
+  tickSize: number;
+  /** Index of the lowest row (row r is centred on r·k ticks). */
+  row0: number;
+  rows: number;
+  /** Sell volume per row (they hit the bid), lowest row first. */
+  bid: Float64Array;
+  /** Buy volume per row (they took the ask). */
+  ask: Float64Array;
+  buy: number;
+  sell: number;
+  volume: number;
+  delta: number;
+  trades: number;
+  vwap: number;
+  /** The row with the most volume, as an offset from row0. */
+  poc: number;
+  unfinishedHigh: boolean;
+  unfinishedLow: boolean;
+}
+
+export interface FlowSummary {
+  buy: number;
+  sell: number;
+  volume: number;
+  delta: number;
+  vwap: number;
+  trades: number;
+}
+
+/** `chart.orderflow`: the trades and book behind the bars, for the footprint and liquidity heatmap. */
+export class OrderFlow {
+  constructor(chart?: Chart | null);
+  trades: TradeTape | null;
+  book: OrderBook | null;
+  /** Price increment the footprint counts in (default: one unit of the symbol's last decimal). */
+  tickSize: number;
+  /** Only trades and snapshots before this time count. A replay sets it. */
+  until: Time;
+  readonly hasTrades: boolean;
+  readonly hasBook: boolean;
+  /** Replace the order flow; omitted parts are cleared. */
+  set(flow?: OrderFlowInput): void;
+  clear(): void;
+  addTrade(trade: TradeInputRow): void;
+  addSnapshot(snapshot: BookSnapshotInput): void;
+  /** The trades of bar i: [from, to) in the tape. */
+  barTrades(i: number): [number, number];
+  /** Footprint of bar i with rows of k ticks (null when it has no trades). */
+  footprint(i: number, k?: number): Footprint | null;
+  /** Buy, sell, delta and VWAP of bar i (null when it has no trades). */
+  summary(i: number): FlowSummary | null;
+  /** The same for the bars [i0, i1] together. */
+  summaryOf(i0: number, i1: number): FlowSummary | null;
+  /** Index of the book snapshot in effect at a time (−1 when there is none). */
+  bookAt(time: Time): number;
+  /** The book at the end of bar i. */
+  bookOf(i: number): { time: Time; bids: [number, number][]; asks: [number, number][] } | null;
+}
+
+export function computeFootprint(tape: TradeTape, from: number, to: number, tickSize: number, k?: number, options?: { maxRows?: number }): Footprint | null;
+/** The price range a row covers, edge to edge. */
+export function rowSpan(row: number, k: number, tickSize: number): [number, number];
+export function rowPrice(row: number, k: number, tickSize: number): number;
+export const BUY_IMBALANCE: 1;
+export const SELL_IMBALANCE: 2;
+/** Diagonal imbalances per row: ask[r] ≥ ratio × bid[r − 1] (buy), bid[r] ≥ ratio × ask[r + 1] (sell). */
+export function findImbalances(bid: ArrayLike<number>, ask: ArrayLike<number>, options?: { ratio?: number; min?: number }): Uint8Array;
+/** Runs of at least `count` rows with an imbalance on the same side. */
+export function stackedImbalances(flags: Uint8Array, count?: number): { side: 'buy' | 'sell'; from: number; to: number }[];
+
+export interface DepthGrid {
+  /** Resting size per cell, column after column (cols × rows). */
+  cells: Float32Array;
+  cols: number;
+  rows: number;
+  col0: number;
+  row0: number;
+  group: number;
+  step: number;
+  bid: Float64Array;
+  ask: Float64Array;
+  last: Int32Array;
+  max: number;
+}
+
+export function computeDepthGrid(
+  book: OrderBook,
+  data: { time: ArrayLike<number>; length: number },
+  a: number,
+  b: number,
+  group: number,
+  step: number,
+  options?: { lo?: number; hi?: number; until?: Time; stale?: number; samples?: number; maxRows?: number },
+): DepthGrid | null;
+/** The colors of a heatmap from the least to the most: 'thermal' (dark blue to pale gold) or 'ink' (one hue). */
+export function heatColors(theme: Theme, palette?: 'thermal' | 'ink', count?: number): string[];
+
 /* ───────────── Chart ───────────── */
 
 export interface ChartOptions {
@@ -756,6 +953,7 @@ export interface ChartEvents {
   'trade:hover': TradeHit | null;
   'trade:click': TradeHit;
   markers: any;
+  orderflow: OrderFlow;
   'marker:hover': { items: BarMarker[]; [key: string]: any } | null;
   'marker:click': { items: BarMarker[]; [key: string]: any };
   'priceline:drag': PriceLineEvent;
@@ -782,6 +980,8 @@ export class Chart extends EventEmitter {
   readonly drawings: DrawingManager;
   readonly trades: TradeMarkers;
   readonly markers: BarMarkers;
+  /** Trades with their side and the order book, for the footprint and liquidity heatmap. */
+  readonly orderflow: OrderFlow;
   readonly priceLines: PriceLine[];
   readonly root: HTMLElement;
   readonly width: number;
@@ -905,7 +1105,7 @@ export class Replay {
 export interface ReplayPlayerOptions extends ReplayOptions {
   /** Bars per second while playing. */
   speed?: number;
-  /** Cut chart.trades and chart.markers at the horizon (default true). */
+  /** Cut chart.trades, chart.markers and chart.orderflow at the horizon (default true). */
   markers?: boolean;
 }
 

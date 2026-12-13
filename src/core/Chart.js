@@ -2,6 +2,7 @@ import { DrawingManager } from '../drawings/DrawingManager.js';
 import { Indicator } from '../indicators/Indicator.js';
 import { BarMarkers } from '../markers/BarMarkers.js';
 import { TradeMarkers } from '../trades/TradeMarkers.js';
+import { OrderFlow } from '../orderflow/OrderFlow.js';
 import { priceLineRange, spreadBoxes } from './priceLines.js';
 import { BarData } from './BarData.js';
 import { EventEmitter } from './EventEmitter.js';
@@ -34,11 +35,13 @@ let lineUid = 0;
  *   chart.trades          where a position was entered and left, at the exact time and price (see TradeMarkers)
  *   chart.markers        shapes with a short text above or below bars (journal pins, dividends, events), see BarMarkers
  *   chart.addPriceLine()  horizontal lines such as an average cost, a target or a stop
+ *   chart.orderflow       the trades with their aggressor side and the order book over time, which the footprint
+ *                         and liquidity heatmap chart types draw from (see OrderFlow)
  *
  * Events: 'crosshair' 'range' 'data' 'history' 'indicators' 'type' 'tool' 'drawings'
  *           'drawing:select' 'indicator:settings' 'theme' 'frame'
  *           'trades' 'trade:hover' 'trade:click' 'markers' 'marker:hover' 'marker:click'
- *           'priceline:drag' 'priceline:change' ({ line, price, from }) 'timezone'
+ *           'priceline:drag' 'priceline:change' ({ line, price, from }) 'timezone' 'orderflow'
  */
 export class Chart extends EventEmitter {
   /**
@@ -132,6 +135,7 @@ export class Chart extends EventEmitter {
     this.priceLines = [];
     this.trades = new TradeMarkers(this);
     this.markers = new BarMarkers(this);
+    this.orderflow = new OrderFlow(this);
     this.legend = new Legend(this);
     this.interaction = new Interaction(this);
     this.legend.rebuild();
@@ -215,7 +219,7 @@ export class Chart extends EventEmitter {
     this.markers.dataChanged();
     this.panes[0].scale.auto = true;
     if (!keepZoom) {
-      ts.maxSpacing = 80;
+      ts.maxSpacing = this.#maxSpacing();
       ts.barSpacing = 8;
     }
     ts.rightIndex = anchor === null ? ts.realtimeIndex : ts.timeToIndex(anchor);
@@ -347,6 +351,12 @@ export class Chart extends EventEmitter {
     this.main = next;
     next.attach(this, this.panes[0]);
     next.setData(this.data);
+    // Some types need wider bars (a footprint prints numbers in them); fitTimeRange sets its own limit.
+    if (!this.#fit) {
+      const ts = this.timeScale;
+      ts.maxSpacing = this.#maxSpacing();
+      ts.barSpacing = Math.min(ts.barSpacing, ts.maxSpacing);
+    }
     this.revision++;
     this.legend.rebuild();
     this.emit('type', type);
@@ -522,6 +532,11 @@ export class Chart extends EventEmitter {
     this.invalidate();
   }
 
+  /** The widest bars may be, in CSS px: 80, or more when the chart type asks for it (`static maxSpacing`). */
+  #maxSpacing() {
+    return Math.max(80, this.main?.constructor.maxSpacing ?? 0);
+  }
+
   /** Release the lock set by fitTimeRange. */
   releaseFit() {
     this.#fit = null;
@@ -535,7 +550,7 @@ export class Chart extends EventEmitter {
     const a = Math.max(0, Math.ceil(ts.timeToIndex(fit.from) - 1e-9));
     const b = fit.to === null ? n - 1 : Math.min(n - 1, Math.floor(ts.timeToIndex(fit.to) + 1e-9));
     const bars = Math.max(Math.min(5, n), b - a + 1); // always show at least a few bars (so edge clamping never cuts off the latest)
-    ts.maxSpacing = Math.max(80, ts.width); // stretch edge to edge even when there are few bars
+    ts.maxSpacing = Math.max(this.#maxSpacing(), ts.width); // stretch edge to edge even when there are few bars
     ts.barSpacing = ts.width / bars;
     ts.rightIndex = b;
   }

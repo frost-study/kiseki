@@ -10,9 +10,11 @@
  * Built-ins are registered through the same API (the imports below).
  *
  * Host data that is not a series goes through the chart itself: chart.trades (entries and exits at their
- * exact time and price) and chart.addPriceLine() (levels such as an average cost).
+ * exact time and price), chart.addPriceLine() (levels such as an average cost) and chart.orderflow (the trades
+ * with their aggressor side and the order book over time, for the footprint and liquidity heatmap chart types).
  */
 import './series/builtins.js';
+import './series/orderflow.js';
 import './indicators/builtins.js';
 import './indicators/volume.js';
 import './indicators/compare.js';
@@ -32,6 +34,11 @@ export { TimeZone, timeZone, localZone, resolveZone, offsetAt, wallToUtc, startO
 export { t, setLocale, getLocale, addMessages } from './core/i18n.js';
 export * as plots from './core/plots.js';
 export { Series } from './series/Series.js';
+export { TradeTape, sideOf } from './orderflow/TradeTape.js';
+export { OrderBook } from './orderflow/OrderBook.js';
+export { OrderFlow } from './orderflow/OrderFlow.js';
+export { computeFootprint, findImbalances, stackedImbalances, rowSpan, rowPrice, BUY_IMBALANCE, SELL_IMBALANCE } from './orderflow/footprint.js';
+export { computeDepthGrid, heatColors } from './orderflow/heatmap.js';
 export { Indicator } from './indicators/Indicator.js';
 export * as math from './indicators/math.js';
 export { computeHeatmap, computeVolumeProfile } from './indicators/volume.js';

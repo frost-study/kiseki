@@ -1,5 +1,7 @@
 import { BarData } from '../core/BarData.js';
 import { t } from '../core/i18n.js';
+import { TradeTape } from '../orderflow/TradeTape.js';
+import { BookSim, SideRule, activeStart, levelStepFor, synthesizeBook } from './orderflow-sim.js';
 import { MarketSim, expandBars, generateHistory, synthesizeTicks } from './simulator.js';
 import { Aggregator, TIMEFRAMES, aggregateTicks, resample, timeframeById } from './timeframes.js';
 
@@ -26,9 +28,11 @@ export const DEMO_SYMBOLS = [
  *   async history(symbolId, tfId)    returns a BarData
  *   subscribe(symbolId, tfId, onBar) live updates via onBar(bar, isNew); returns an unsubscribe function
  *
- * Two more are optional:
+ * Three more are optional:
  *   async older(symbolId, tfId, before, count)   bars older than `before`, loaded as the user scrolls back
  *   replaySources(symbolId, tfId)                the finest data there is, for replaying tick by tick
+ *   orderFlow(symbolId)                          trades with their aggressor side and the order book over time,
+ *                                                for the footprint and liquidity heatmap ({ trades, book, tickSize })
  */
 export class DemoFeed {
   /**
@@ -38,9 +42,15 @@ export class DemoFeed {
    * @param {number} [opts.fineDays]  how many recent days are kept as 1-minute bars
    * @param {number} [opts.page]      serve the history in pages: `history()` returns only the latest `page` bars and
    *   `older()` the ones before (0, the default, returns everything at once)
+   * @param {number} [opts.flowHours] how many of the last hours of trading `orderFlow()` serves with the trades' side
+   * @param {number} [opts.bookHours] how many of the last hours of trading it synthesizes a book for
+   * @param {number} [opts.bookInterval] ms between book snapshots
    */
-  constructor({ utcOffset = 0, ticks = 1_200_000, fineDays = 60, page = 0 } = {}) {
+  constructor({ utcOffset = 0, ticks = 1_200_000, fineDays = 60, page = 0, flowHours = 8, bookHours = 2, bookInterval = 1000 } = {}) {
     this.utcOffset = utcOffset;
+    this.flowHours = flowHours;
+    this.bookHours = bookHours;
+    this.bookInterval = bookInterval;
     this.page = Math.max(0, Math.floor(page) || 0);
     this.tickTarget = ticks;
     this.fineDays = fineDays;
@@ -153,6 +163,39 @@ export class DemoFeed {
     return [st.coarse.slice(0, st.fineFrom), fine, ticks];
   }
 
+  /**
+   * Order flow (optional for a feed): the recent trades with the side that took the other's order, and the order
+   * book over the last hours, for the footprint and liquidity heatmap. The live feed keeps appending to the same
+   * tape and book, one snapshot a second of market time. Null for imported data.
+   * @returns {{ trades: TradeTape, book: import('../orderflow/OrderBook.js').OrderBook, tickSize: number } | null}
+   */
+  orderFlow(symbolId) {
+    const st = this.#state(symbolId);
+    if (st.static) return null;
+    if (!st.flow) {
+      const ticks = this.#ticks(st);
+      const sym = st.sym;
+      // The last hours of trading (a market that is closed now still has its last session).
+      const from = activeStart(ticks.time, ticks.length, this.flowHours * HOUR);
+      const rule = new SideRule(sym.seed ^ 0x5eed, from > 0 ? ticks.close[from - 1] : NaN);
+      const trades = new TradeTape(ticks.length - from + 4096);
+      let total = 0;
+      for (let i = from; i < ticks.length; i++) {
+        trades.push(ticks.time[i], ticks.close[i], ticks.volume[i], rule.next(ticks.close[i], ticks.time[i]));
+        total += ticks.volume[i];
+      }
+      const tickSize = 10 ** -sym.precision;
+      const last = trades.length ? trades.price[trades.length - 1] : sym.price;
+      const avg = trades.length ? total / trades.length : 1;
+      const sim = new BookSim({ seed: sym.seed, step: levelStepFor(last, tickSize), depth: 40, size: avg * 6, precision: sym.precision });
+      const book = synthesizeBook(sim, trades, activeStart(trades.time, trades.length, this.bookHours * HOUR), this.bookInterval, st.sim.cal);
+      const nextBook = book.length ? book.lastTime + this.bookInterval : Math.ceil(st.simTime / this.bookInterval) * this.bookInterval;
+      st.flow = { trades, book, tickSize, rule, sim, nextBook };
+    }
+    const { trades, book, tickSize } = st.flow;
+    return { trades, book, tickSize };
+  }
+
   /** Number of ticks held (0 if none have been synthesized yet). */
   tickCount(symbolId) {
     return this.#states.get(symbolId)?.ticks?.length ?? 0;
@@ -223,6 +266,18 @@ export class DemoFeed {
       const time = Math.floor(st.simTime);
 
       if (st.ticks) st.ticks.push(time, price, price, price, price, size);
+      const flow = st.flow;
+      if (flow) {
+        // The book as it stood before this trade, once a second; after a closed market, from the open on.
+        const iv = this.bookInterval;
+        if (time - flow.nextBook > 60_000) flow.nextBook = Math.ceil(time / iv) * iv;
+        const n = flow.trades.length;
+        while (flow.nextBook <= time && n) {
+          flow.sim.record(flow.book, flow.nextBook, flow.trades.price[n - 1], flow.trades.side[n - 1]);
+          flow.nextBook += iv;
+        }
+        flow.trades.push(time, price, size, flow.rule.next(price, time));
+      }
       // Apply to both the 1-minute and the hourly bars (so the live part is still there after a timeframe switch).
       for (const [store, step] of [[fine, MIN], [st.coarse, HOUR]]) {
         const bucket = Math.floor(time / step) * step;

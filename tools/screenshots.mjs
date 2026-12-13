@@ -90,6 +90,46 @@ const SHOTS = {
     await page.close();
   },
 
+  /** Order flow on the demo's equity at its last close: a footprint of 1-minute bars, then the liquidity heatmap of 1-second bars. */
+  async orderflow(cdp) {
+    const page = await openPage(cdp, { width: 1000, height: 560 });
+    await page.goto('/?lang=en&symbol=FABLE&tf=1m&claude=0');
+    await page.until('window.kiseki?.chart?.data?.length > 100');
+    await page.eval(`(() => {
+      const k = window.kiseki;
+      k.pauseSaving(true);
+      k.setLive(false);
+      const c = k.chart;
+      for (const ind of [...c.indicators]) c.removeIndicator(ind);
+      c.addIndicator('volume');
+      return true;
+    })()`);
+    await sleep(1000); // leaving live reloads the bars, which resets the zoom
+    await page.eval(`(() => {
+      const k = window.kiseki;
+      const c = k.chart;
+      k.setType('footprint');
+      c.animateView({ barSpacing: 100, rightIndex: c.data.length + 0.5 }, 0);
+      return true;
+    })()`);
+    await page.shot('footprint.png');
+    await page.eval(`(() => {
+      window.kiseki.setTimeframe('1s');
+      return true;
+    })()`);
+    await page.until('window.kiseki.chart.data.length > 10000');
+    await page.eval(`(() => {
+      const k = window.kiseki;
+      k.setType('liquidity');
+      const c = k.chart;
+      Object.assign(c.timeScale, { barSpacing: 3, rightIndex: c.data.length + 12 });
+      c.invalidate();
+      return true;
+    })()`);
+    await page.shot('liquidity.png');
+    await page.close();
+  },
+
   /** examples/trades.html: round trips, a single fill and a price line. */
   async trades(cdp) {
     const page = await openPage(cdp, { width: 1000, height: 640 });
