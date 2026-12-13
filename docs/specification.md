@@ -1,7 +1,7 @@
 # Kiseki Chart: specification
 
-Everything Kiseki Chart does and how to call it: the widgets and their attributes, the engine's API, figures, the plugin
-registries, how the performance figures were measured, the design rules, and how the project is laid out and tested.
+Everything Kiseki Chart does and how to call it: the widgets and their attributes, the engine's API, formulas,
+backtesting, figures, the plugin registries, how the performance figures were measured, the design rules, and how the project is laid out and tested.
 For what it is and a first try, see the [README](../README.md).
 
 - [Running it](#running-it)
@@ -11,6 +11,11 @@ For what it is and a first try, see the [README](../README.md).
   [Comparing symbols](#comparing-symbols) · [Time zones](#time-zones) ·
   [Trade markers and price lines](#trade-markers-and-price-lines) · [Markers on bars](#markers-on-bars) ·
   [Order flow](#order-flow)
+- [Formulas](#formulas) · [The language](#the-language) · [Series and functions](#series-and-functions) ·
+  [Why a formula can be trusted](#why-a-formula-can-be-trusted)
+- [Backtesting](#backtesting) · [How orders fill](#how-orders-fill) · [Strategies](#strategies) ·
+  [Rules as formulas](#rules-as-formulas) · [The result](#the-result) · [The strategy tester](#the-strategy-tester) ·
+  [Trading practice](#trading-practice)
 - [Figures](#figures)
 - [Extending](#extending) · [Indicators](#indicators) · [Chart types](#chart-types) · [Drawing tools](#drawing-tools) ·
   [Translations](#translations) · [Connecting data](#connecting-data)
@@ -48,8 +53,13 @@ The screenshots in `docs/` are made by `node tools/screenshots.mjs` (it drives a
 - **12 chart types** — candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns,
   footprint, liquidity heatmap
 - **16 timeframes** — raw ticks, 10 / 100 / 1000-tick bars, 1 / 5 / 15 seconds, 1 minute to monthly
-- **16 indicators** — SMA, EMA, WMA, Bollinger Bands, VWAP, Ichimoku, Parabolic SAR, volume, volume profile, volume bubbles,
-  volume heatmap, RSI, MACD, Stochastic, ATR, OBV
+- **17 indicators** — SMA, EMA, WMA, Bollinger Bands, VWAP, Ichimoku, Parabolic SAR, volume, volume profile, volume bubbles,
+  volume heatmap, RSI, MACD, Stochastic, ATR, OBV, and a formula of your own
+- **Formulas** — indicators, conditions and trading rules typed as text such as `ema(close, 20) - ema(close, 50)`:
+  checked as you type, never run as code, unable to look ahead
+- **Strategy tester** — a rule or a strategy played over the past, with its trades on the chart, the equity in a pane,
+  the statistics and every trade listed; orders fill on the finest data, with commission, slippage, stops and targets
+- **Trading practice** — buy and sell against a simulated account while a replay plays; stepping back takes trades back
 - **9 drawing tools** — trend line, ray, extended line, horizontal / vertical line, rectangle, parallel channel,
   Fibonacci retracement, measure
 - **Replay** — pick a moment and the chart ends there; play on tick by tick at any speed, or step bar by bar, forward and back
@@ -82,7 +92,7 @@ Load one script and write a tag. The gallery page (`widgets.html`) lets you chan
 
 | Tag | What it shows | Main attributes |
 |---|---|---|
-| `kiseki-chart` | The full chart: timeframes, chart types, indicators, drawing tools | `symbol` `timeframe` `type` `indicators` `hide` (`mast` `strip` `dock` `brand`) `symbol-change` `persist` `sample-trades` `replay` |
+| `kiseki-chart` | The full chart: timeframes, chart types, indicators, drawing tools | `symbol` `timeframe` `type` `indicators` `hide` (`mast` `strip` `dock` `brand`) `symbol-change` `persist` `sample-trades` `replay` `tester` |
 | `kiseki-summary` | Price, change over a period, a chart, and the period high / low / spread / volume. Several symbols become tabs | `symbols` `range` `type` |
 | `kiseki-price-card` | A card with the price and a small chart, plus a bar showing where the price sits in the period range | `symbol` `range` |
 | `kiseki-ribbon` | A scrolling strip of prices and daily changes with tiny sparklines | `symbols` `speed` `mode="static"` `target` |
@@ -113,7 +123,7 @@ To load the widgets from another origin, serve `embed.js` and `src/` with CORS e
 The source runs as it is, one request per module. `npm run build` also writes two single files into `dist/`, with the
 project's own small bundler ([tools/bundle.mjs](../tools/bundle.mjs), nothing to install): `kiseki-embed.js` (the widgets;
 loading it registers the tags) and `kiseki-chart.js` (the engine). They are not minified, so they read like the source;
-the engine is about 130 kB gzipped. [examples/single-file.html](../examples/single-file.html) runs on one of them, and the
+the engine is about 200 kB gzipped. [examples/single-file.html](../examples/single-file.html) runs on one of them, and the
 live demo serves both under `dist/`.
 
 Type definitions are written by hand and sit next to what they describe: [src/index.d.ts](../src/index.d.ts) for the engine and
@@ -384,6 +394,248 @@ snapshots, one a second with 40 levels a side. Both are synthetic: sides follow 
 follow a slowly drifting field with a few larger walls that are pulled when the price comes near. The live feed keeps
 adding to both.
 
+## Formulas
+
+A formula is an expression over the bars, written as text. It is how an indicator can be typed instead of programmed,
+and how a trading rule is written down (see [Rules as formulas](#rules-as-formulas)).
+
+```js
+import { compileFormula } from './src/index.js';
+
+const f = compileFormula('crossover(close, highest(high, 20)[1]) and volume > 2 * sma(volume, 20)');
+f.outputs;                                  // [{ key: 'o0', name: '…', type: 'bool', scale: 'other' }]
+const run = f.bind();                       // its own buffers; bind again for another chart
+run.update(data, 0, data.length, { zone }); // every bar
+run.update(data, data.length - 1);          // a live tick: only the last bar, in constant time
+run.out.o0;                                 // Float64Array: 1 (true), 0 (false) or NaN (unknown) per bar
+```
+
+On a chart it is the indicator `formula`: `chart.addIndicator('formula', { expr: 'ema(close, 20)\nema(close, 50)' })`,
+or **Indicators → Formula** in the widget, which opens a field that checks the text as you type and lists everything
+that can be used. Each output becomes a plot. Numbers are lines, on the price scale when they are prices (an average
+of closes, a channel) and in a pane of their own when they are not (an RSI, a difference of two averages, a volume);
+`pane: 'price' | 'own'` overrides that. A condition shades the bars on which it is true. The indicator is saved as its
+text, so it travels with `chart.serialize()` like any other.
+
+### The language
+
+| | |
+|---|---|
+| Statements | One per line, or separated by `;`. `name = expression` defines a variable. A bare expression is an output; when there is none, the last variable is. `#` and `//` start a comment. |
+| Values | Numbers, `true`, `false`, `na` (unknown), the built-in series, variables. |
+| Operators | From loosest to tightest: `c ? a : b` · `or` `\|\|` · `and` `&&` · `not` `!` · `<` `<=` `>` `>=` `==` `!=` (not chained) · `+` `-` · `*` `/` `%` · unary `-` · `^` · `x[n]` and calls. |
+| History | `x[n]` is the value of `x` n bars ago, with `n` a constant whole number from 0 up. There is nothing else that reaches another bar, and no way to reach a later one. |
+| Types | Numbers and true/false. They do not mix: `close > 1` is a condition, and `(close > 1) + 1` is an error that says so. |
+| Unknown | A value that cannot be known yet (an average still warming up, a division of zero by zero) is `na`, and whatever is computed from it is `na`, except in logic, which is three-valued (`false and na` is false). `nz(x, y)` gives a default; `isna(x)` asks. |
+
+Errors point at the place and say what to do: *Line 2, column 9: Unknown function “smaa”. Did you mean “sma”?* A
+`FormulaError` carries `line`, `col`, `pos`, `end`, and a `template` with `params` so the message can be translated
+(the Japanese UI does).
+
+### Series and functions
+
+| | |
+|---|---|
+| Series | `open` `high` `low` `close` `volume` · `hl2` `hlc3` `ohlc4` · `tr` (true range) · `vwap` (since the start of the day) · `index` · `time` `year` `month` `day` `weekday` `hour` `minute` (in the chart's time zone) |
+| Averages | `sma(x, n)` `ema(x, n)` `wma(x, n)` `rma(x, n)` |
+| Windows | `sum(x, n)` `stdev(x, n)` `highest(x, n)` `lowest(x, n)` `count(cond, n)` `cum(x)` |
+| Change | `change(x, n = 1)` `roc(x, n = 1)` |
+| Oscillators | `rsi(x, n = 14)` `atr(n = 14)` `stoch(n = 14)` `macd(x, fast = 12, slow = 26)` |
+| Crossings | `crossover(a, b)` `crossunder(a, b)` `cross(a, b)` |
+| State | `barssince(cond)` `valuewhen(cond, x)` `rising(x, n)` `falling(x, n)` |
+| Math | `abs` `sqrt` `log` `exp` `floor` `ceil` `sign` `round(x, digits = 0)` `pow(a, b)` `min(a, b, …)` `max(a, b, …)` `clamp(x, lo, hi)` |
+| Logic | `nz(x, y = 0)` `isna(x)` `if(cond, a, b)` |
+
+Window lengths are constant whole numbers from 1 to 5000. `rsi` and `atr` give exactly what the indicators of the same
+name give. `FORMULA_FUNCTIONS` and `FORMULA_SERIES` list all of this with a description each, for a help panel of your
+own (the widget's and the Claude assistant's are built from them).
+
+### Why a formula can be trusted
+
+A formula is text that may come from anywhere: a saved layout, a link, another person, an AI. So:
+
+- **It is never run as code.** The text is tokenized and parsed by hand into a graph of typed nodes; there is no `eval`
+  and no `new Function`, and names are looked up in a table of the language's own, so nothing in the page can be named.
+- **It is bounded.** At most 4000 characters, 400 nodes, 16 outputs, 64 levels of nesting, and windows and look-backs
+  of 5000 bars. Each node is one loop over the bars with a fixed cost per bar, so the worst formula still costs a
+  known amount.
+- **It cannot look ahead.** Every node reads rows up to its own and no further. The tests compile random formulas over
+  the whole grammar and check that appending bars never changes an earlier result, and that updating bar by bar (the
+  forming bar changing several times) equals computing everything at once, exactly.
+
+Equal subexpressions are computed once (`ema(close, 20)` used three times is one loop), constants are folded, and a
+million bars take from under 10 ms (a difference of two averages) to about 100 ms (seven outputs over 23 nodes).
+
+## Backtesting
+
+`runBacktest` plays a strategy over the past and tells what it would have done.
+
+```js
+import { runBacktest } from './src/index.js';
+
+const result = runBacktest({
+  sources: [minuteBars, ticks],     // the finest data there is, oldest first (the same shape a Replay takes)
+  timeframe: '1h',                  // the bars the strategy sees
+  strategy: 'ma-cross',             // a registered strategy, or a definition (see below)
+  inputs: { fast: 10, slow: 40 },
+  from: Date.UTC(2026, 0, 1),       // trade from here on; earlier bars only warm the indicators up
+  capital: 100_000,
+  size: { type: 'percent', value: 50 },   // what an order trades without a quantity: 'percent' of equity, 'cash', 'units'
+  commission: 0.0005,               // a fraction of each fill's value
+  slippage: 0.5,                    // price units against you on market and stop fills
+  tickSize: 0.5,
+  allowShort: false,
+});
+chart.trades.set(result.trades);    // the round trips, on the chart
+```
+
+A [Replay](#replay) rebuilds the bars and a `Broker` fills the orders. Each step takes the source rows of the next bar
+and (1) feeds them to the broker, so the orders decided at the previous close fill inside this bar, on the fine data;
+(2) lets the replay apply them, so the strategy's data holds that bar, complete, and nothing after it; (3) updates the
+indicators, notes the equity and calls the strategy. A strategy therefore sees a bar only once it has closed, and what
+it orders can only fill on rows after that bar. `new Backtest(options)` is the same engine for stepping by hand
+(`step()`, `result()`).
+
+### How orders fill
+
+The `Broker` is a simulated account that fills orders on prices that really traded, and never on one it had seen
+before the order existed. It can be used alone (`broker.submit(order)`, `onPrice(time, price)`, `onBar(time, o, h, l, c)`).
+
+| | |
+|---|---|
+| On ticks | A market order fills at the next price, plus slippage against you. A resting limit fills at its own price when a price at or beyond it prints; a stop fills at the price that triggered it, plus slippage. |
+| On bars | A bar is walked open → the extreme nearer the open → the other extreme → close. The open is a jump, so gaps count: a stop gapped through fills at the open (worse than its price), a limit at the open (better). Orders inside a leg fill at their own price. |
+| Stop and target | `setStop(price)` / `setTarget(price)` protect the whole position and are cleared when it closes or reverses. When both lie within what is left of a bar and the path cannot tell which came first, the stop is taken to have been hit first. |
+| Attached levels | An order can carry its own stop and target, as distances from the price it fills at: `attach: { stop: { percent: 2 }, target: { distance: 150 } }`. They stand from the fill on, so the rest of the bar the entry filled in can already hit them. |
+| One position | Buys and sells net against each other; a fill larger than the position reverses it. Round trips are matched first in, first out. |
+| Costs | `commission` × value + `fee`, per fill. A trade's `pnl` is net of the costs of both its legs. |
+| Tick size | Market fills round to the nearest tick, limits and targets to the tick at or better than their price, stops against you. |
+
+There is no margin and no buying-power check. An order that cannot be accepted comes back `rejected` with a reason
+instead of throwing. Events: `order`, `fill`, `trade`.
+
+### Strategies
+
+A strategy is a definition, registered like an indicator (`strategies.register(def)`) or passed as it is. The built-in
+ones, `ma-cross`, `breakout` and `rsi-reversion` in [src/backtest/builtins.js](../src/backtest/builtins.js), are short
+enough to read as examples.
+
+```js
+import { strategies } from './src/index.js';
+
+strategies.register({
+  id: 'pullback',
+  name: 'Pullback',
+  title: 'Pullback in an uptrend',
+  description: 'Buys a dip of the RSI while the price is above its long average',
+  inputs: {
+    trend: { type: 'int', label: 'Trend length', default: 200, min: 2 },
+    stop: { type: 'float', label: 'Stop (× ATR)', default: 2, min: 0 },
+  },
+  init(ctx) {                            // once; the warm-up bars are already in ctx.data
+    ctx.state.avg = ctx.indicator('sma', { length: ctx.inputs.trend });
+    ctx.state.rsi = ctx.indicator('rsi', { length: 3 });
+    ctx.state.atr = ctx.indicator('atr');
+  },
+  onBar(ctx) {                           // after every bar that closes; ctx.i is that bar
+    const { avg, rsi, atr } = ctx.state;
+    const i = ctx.i;
+    if (ctx.position.qty) {
+      if (rsi.value[i] > 70) ctx.exit({ tag: 'RSI high' });
+    } else if (ctx.close > avg.value[i] && rsi.value[i] < 15) {
+      ctx.buy({ tag: 'Dip', attach: { stop: { distance: ctx.inputs.stop * atr.value[i] } } });
+    }
+  },
+});
+```
+
+| `ctx` | |
+|---|---|
+| `data` `i` `time` `open` `high` `low` `close` `volume` | The completed bars; bar `i` has just closed and nothing after it exists |
+| `inputs` `state` `zone` | The inputs, an object of the strategy's own, the time zone |
+| `indicator(id, inputs)` | A registered indicator over the bars, kept up to date: `ma.value[ctx.i]`, `bb.upper[ctx.i]` |
+| `position` `equity` `cash` `broker` | The account (`position`: `{ qty, avgPrice, side }`) |
+| `buy(o)` `sell(o)` | A market order, or a limit / stop order with `limit` / `stop`. Size: `qty`, or `cash`, `percent`, or the run's `size`; without `qty`, an order against the position reverses it. `tag` names it on the chart. |
+| `exit(o)` | Close the whole position at the next price |
+| `setStop(price)` `setTarget(price)` `cancelAll()` | Protective levels and working orders |
+
+### Rules as formulas
+
+`ruleStrategy` makes a strategy from conditions written as [formulas](#formulas), so a rule can be saved, shared and
+typed without being code.
+
+```js
+import { ruleStrategy, runBacktest } from './src/index.js';
+
+const strategy = ruleStrategy({
+  long: 'crossover(ema(close, 20), ema(close, 50))',   // go long when this is true
+  exit: 'crossunder(ema(close, 20), ema(close, 50))',  // leave the long
+  short: '', cover: '',                                // the same for the short side
+  stop: { atr: 2 },                                    // { percent }, { atr, length }, or a formula for the distance
+  target: { percent: 6 },
+});
+runBacktest({ sources, timeframe: '1h', strategy });
+```
+
+Once a bar has closed: in a long, `exit` or `short` leaves it (`short` reverses when shorts are allowed); in a short,
+`cover` or `long`; flat, `long` enters, otherwise `short`. A rule that is still unknown counts as false. The stop and
+the target travel with the entry order, measured from the price it really fills at. A rule that does not compile, or
+is a number where a condition is needed, throws a `RuleError` that says which rule and where.
+
+### The result
+
+`{ strategy, timeframe, from, to, bars, trades, fills, orders, equity, stats, final, options }`.
+
+- `trades` are round trips in the shape `chart.trades.set()` takes: `{ side, qty, entry: { time, price }, exit, pnl,
+  pnlPct, cost, mae, mfe, tag, exitReason, exitTag }`. A position still open at the end is listed without an `exit`.
+- `equity` is `{ time, value, length }`: the starting capital, then the account at the end of every traded bar.
+- `stats` (also `summarize({ trades, equity, capital, data })` on its own) holds `netProfit` `netProfitPct`
+  `grossProfit` `grossLoss` `profitFactor` · `trades` `wins` `losses` `winRate` `avgTrade` `avgWin` `avgLoss` `payoff`
+  `expectancy` `largestWin` `largestLoss` `maxWinStreak` `maxLossStreak` `avgHoldMs` · `maxDrawdown` `maxDrawdownPct`
+  (with when) `sharpe` `sortino` `cagr` · `exposure` `buyHoldPct` `costs` `open` `openPnl`. Profits count closed trades;
+  losses are negative, drawdowns positive; a number that is not defined (a ratio of nothing) is `NaN`. Sharpe and
+  Sortino are from daily equity, annualised by the trading days actually seen.
+
+A backtest is a description of the past under stated assumptions, not a forecast. The assumptions here are the ones
+above: fills at traded prices on the finest data given, the costs you set, and no limit on size.
+
+### The strategy tester
+
+In the full chart widget the **Strategy** button opens a panel under the chart: choose a built-in or registered
+strategy or write **Rules**, set the account and costs, and press **Run**. The trades appear on the chart, the equity in
+a pane, and the panel shows the statistics and the trades; clicking a trade shows it on the chart. Runs use the
+feed's `replaySources`, the data a replay plays, and say whether fills came from ticks or bars. Changing the symbol or
+the timeframe runs the test again. `tester="false"` leaves the tester and the trading practice out (`widget.tester` is then `null`).
+
+```js
+const widget = createChartWidget(el, { symbol: 'FABLE' });
+widget.tester.config.strategy = 'breakout';     // or 'rules', with widget.tester.config.rules
+const result = widget.tester.run();             // shows it; null (and a message) when it could not run
+widget.tester.close();
+```
+
+### Trading practice
+
+`Practice` is an account for trading by hand on a [Replay](#replay). In the widget it is the **Practice** button of
+the replay bar: a quantity, Buy, Sell, Close, and a stop and a target as lines that can be dragged.
+
+```js
+import { Practice, Replay } from './src/index.js';
+
+const replay = new Replay({ sources: [ticks], timeframe: '5m' });
+const practice = new Practice(replay, { capital: 100_000 });
+replay.seek(time);   practice.sync();     // after every move of the replay, in either direction
+practice.buy(10);                         // fills on the first row after this moment
+replay.stepBar();    practice.sync();
+practice.setStop(98.5);
+practice.broker.position;  practice.report();   // { trades, equity, stats }
+```
+
+- **No look-ahead.** An order fills on a row that came after it was given, never on one already seen.
+- **Path-free.** The account at a moment depends only on what was done before it. Stepping the replay back takes back
+  what was done from that moment on, which is how a decision is tried again; reaching a moment by playing, seeking or
+  stepping back and forth leaves the same account. The tests walk a random path and compare.
+
 ## Figures
 
 `Chart` draws bar-indexed time series. **Figures** are for everything else: a sparkline, a fan of bands over time, a bump
@@ -447,7 +699,8 @@ fig.on('click', ({ mark }) => select(mark?.datum));       // pointer events are 
 
 ## Extending
 
-There are three registries for `Chart` (`figureTypes` and `markTypes` are described under [Figures](#figures)). The built-ins are registered through the same API, so plugins are treated exactly like them, and the
+There are three registries for `Chart` (`figureTypes` and `markTypes` are described under [Figures](#figures), and
+`strategies` under [Backtesting](#strategies)). The built-ins are registered through the same API, so plugins are treated exactly like them, and the
 UI lists the registries directly, so whatever you register shows up in the menus.
 Working examples of each are in [examples/plugins.js](../examples/plugins.js).
 
@@ -489,6 +742,10 @@ recalculates, and `calc` copies the values into `out[key]`. A `custom` plot with
 price range, so a shaded band can be autoscaled to.
 A line's color, width, dash and axis label can be set per instance: `chart.addIndicator('sma', { length: 25 }, { value: { color: '#c60', width: 1, dash: [5, 4], axisLabel: false } })`
 (the keys are the plots' `key`s; `chart.updateIndicator(ind, inputs, styles)` changes them later).
+A definition whose plots depend on its inputs gives `specialize(inputs)`, which returns the definition for those
+inputs; the chart calls it when the indicator is added and whenever its inputs change, and moves the indicator between
+the price pane and a pane of its own when `overlay` changes (the `formula` indicator is built this way — see
+[src/indicators/formula.js](../src/indicators/formula.js)).
 Every field of a definition is documented at the top of [src/indicators/Indicator.js](../src/indicators/Indicator.js).
 
 ### Chart types
@@ -667,6 +924,8 @@ The look is "paper and ink", tuned to stay comfortable over long sessions. Color
 | Drag a draggable price line | Move it (snaps to the tick size) |
 | Replay: click a bar | Start the replay there |
 | Replay: Space / `.` / `,` | Play or pause / one bar forward / one bar back |
+| Practice: drag the stop or the target line | Move it; stepping the replay back takes back the trades made since |
+| Strategy tester: click a trade (or Enter on its row) | Show that trade on the chart |
 | Point at / tap a trade marker | Exact price, time and result |
 | Point at / tap a bar marker | `marker:hover` / `marker:click` for the host |
 
@@ -682,6 +941,8 @@ src/
   markers/     markers on bars (pins, dividends, events)
   orderflow/   trades with their side and the order book over time; footprint and depth grid calculations
   replay/      the past as it was: the replay engine and the player that drives a chart with it
+  formula/     the formula language: parser, typed graph, one loop per kind of node
+  backtest/    the simulated broker, the backtest runner, statistics, strategies, rules as formulas, trading practice
   figures/     charts that are not bar-indexed time series (sparkline, plots composed from marks)
   data/        timeframe aggregation, synthetic data, CSV
   widgets/     embeddable widgets (full chart, summary, price card, price ribbon, heatmap)
@@ -690,7 +951,8 @@ src/
 embed.js       entry point for embedding (loading it registers the <kiseki-…> tags)
 embed.html     page for iframe embedding
 bench.html     benchmark page
-examples/      plugin examples, an example host page, a trade marker example, a page on the single-file build
+examples/      plugin examples, an example host page, a trade marker example, a backtest in a page, a page on the
+               single-file build
 docs/          this specification and the screenshots
 test/          unit tests
 tools/         dev server (with the Claude bridge and its MCP server), the single-file bundler, screenshot and
@@ -707,6 +969,11 @@ dist/          single-file builds, made by `npm run build` (not in the repositor
   For order flow they check footprint sums, rows that keep their prices, diagonal and stacked imbalances, the book grid's
   averages, that nothing from after a replay's horizon is shown, and that the demo's trades and book agree with each other
   (the best bid and ask always around the last trade).
+  For formulas they check every function against a naive implementation, and, over random formulas, that appended
+  bars never change earlier results and that bar-by-bar updates equal a full computation. For the broker they check each
+  fill rule on hand-computed price paths; for the backtest, that a run on data cut at a moment equals the full run up to
+  that moment, on ticks, bars and mixed sources, and that the equity equals the capital plus every trade. For trading
+  practice they check that an order never fills on a row already seen and that the account is the same by any path.
   The type definitions and the single-file builds are checked against what the modules really export.
 - **Randomized stress test** — with the demo page open, run
   `(await import('/tools/fuzz.browser.js')).run({ steps: 500, seed: 1 })` in the console. It calls the public API in random order

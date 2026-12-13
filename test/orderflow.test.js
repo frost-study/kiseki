@@ -394,7 +394,12 @@ test('SideRule: the tick rule, with some trades at an unchanged price going the 
   assert.ok(same.some((s, j) => j && s === same[j - 1]) && same.some((s, j) => j && s !== same[j - 1]));
 });
 
-test('DemoFeed.orderFlow: sided trades for the last hours of trading, a book around them, the same on every load', async () => {
+test('DemoFeed.orderFlow: sided trades for the last hours of trading, a book around them, the same on every load', async (t) => {
+  // The demo simulates the current hour up to "now", so two loads only agree when they see the same clock.
+  const clock = Date.now;
+  const now = clock();
+  Date.now = () => now;
+  t.after(() => (Date.now = clock));
   const make = () => new DemoFeed({ ticks: 60_000, fineDays: 2, flowHours: 2, bookHours: 0.5 });
   const feed = make();
   const flow = feed.orderFlow('MYTH/USD');
@@ -420,7 +425,7 @@ test('DemoFeed.orderFlow: sided trades for the last hours of trading, a book aro
     assert.ok(book.bestBid[k] < book.bestAsk[k]);
     assert.ok(book.bestBid[k] <= trades.price[j] && trades.price[j] <= book.bestAsk[k], `snapshot ${k}`);
   }
-  // reloading gives the same past (the window may have moved on by a second meanwhile)
+  // reloading at the same moment gives the same past
   const again = make().orderFlow('MYTH/USD');
   const T = trades.time[trades.length - 2000];
   const [j1, j2] = [trades.lowerBound(T), again.trades.lowerBound(T)];

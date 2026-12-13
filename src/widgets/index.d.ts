@@ -3,7 +3,7 @@
  * Loading either file also registers the custom elements <kiseki-chart>, <kiseki-summary>, <kiseki-price-card>,
  * <kiseki-ribbon> and <kiseki-heatmap>.
  */
-import type { Chart, Feed, ReplayPlayer, TreemapFigure, Zone } from '../index.js';
+import type { BacktestOptions, BacktestResult, BacktestStats, Broker, BrokerTrade, Chart, EquityCurve, Feed, ReplayPlayer, TreemapFigure, Zone } from '../index.js';
 
 export type { Feed } from '../index.js';
 
@@ -39,6 +39,85 @@ export interface ChartWidgetOptions extends CommonOptions {
   sampleTrades?: Flag;
   /** false hides the replay button. */
   replay?: Flag;
+  /** false hides the strategy tester and the trading practice of a replay. */
+  tester?: Flag;
+}
+
+/** A stop or a target as the settings hold it: `value` is the percent or the ATR multiple, `formula` a price distance. */
+export interface TesterDistance {
+  kind: 'none' | 'percent' | 'atr' | 'formula';
+  value: number;
+  formula: string;
+}
+
+/** What the strategy tester runs. Kept in the widget's state, so it is saved with the other settings. */
+export interface TesterConfig {
+  /** 'rules' (the rules below) or the id of a registered strategy. */
+  strategy: string;
+  rules: { long: string; exit: string; short: string; cover: string; stop: TesterDistance; target: TesterDistance };
+  /** Inputs of the registered strategies, by strategy id. */
+  inputs: Record<string, Record<string, any>>;
+  /** Every bar the feed has, or only the bars on screen (earlier ones warm the indicators up). */
+  range: 'all' | 'visible';
+  capital: number;
+  sizeType: 'percent' | 'cash' | 'units';
+  sizeValue: number;
+  /** Percent of each fill's value. */
+  commission: number;
+  /** Ticks against you on market and stop fills. */
+  slippage: number;
+  shorts: boolean;
+}
+
+/** A result as the tester's panel shows it. */
+export interface TesterReport {
+  title: string;
+  stats: BacktestStats;
+  trades: BrokerTrade[];
+  equity: EquityCurve;
+}
+
+export interface StrategyTester {
+  readonly config: TesterConfig;
+  readonly isOpen: boolean;
+  /** The last backtest's result (null before one, and after the data changed under it). */
+  readonly result: (TesterReport & Partial<BacktestResult>) | null;
+  /** Whether the panel is showing something other than a backtest (a practice session's report). */
+  readonly reporting: boolean;
+  open(): void;
+  close(): void;
+  toggle(): void;
+  /**
+   * Run the configured strategy over the chart's data and show the result. `override` replaces options of
+   * runBacktest for this run (a strategy of your own, a time span). What goes wrong is shown as a toast, and
+   * null is returned.
+   */
+  run(override?: Partial<BacktestOptions> | null): BacktestResult | null;
+  /** As run(), but throws what went wrong (a RuleError, …). */
+  test(override?: Partial<BacktestOptions> | null): BacktestResult;
+  /** Take the result off the chart. */
+  clear(): void;
+  render(): void;
+  /** The chart shows other data now: run the test that is on screen again (the widget calls this itself). */
+  refresh(): void;
+  /** Show a report from elsewhere in the panel (a practice session's); the panel's own controls wait until release(). */
+  show(report: TesterReport | null): void;
+  /** Give the panel back after show(). */
+  release(): void;
+}
+
+/** Trading practice on a replay: a simulated account that sees only what the replay has let happen. */
+export interface PracticeSession {
+  readonly active: boolean;
+  /** The account while a session is on, otherwise null. */
+  readonly broker: Broker | null;
+  /** Orders at the next price. Without a quantity, the one in the practice bar. */
+  buy(qty?: number): void;
+  sell(qty?: number): void;
+  close(): void;
+  setStop(price: number | null): void;
+  setTarget(price: number | null): void;
+  report(): TesterReport | null;
 }
 
 export interface ChartWidget {
@@ -66,6 +145,11 @@ export interface ChartWidget {
   stopReplay(): void;
   /** The player while a replay is on, otherwise null. */
   replay(): ReplayPlayer | null;
+  /** The strategy tester: `tester.run()` tests the configured strategy and shows the result. */
+  readonly tester: StrategyTester | null;
+  /** Show or hide the trading practice of a replay (a replay must be on). */
+  setPractice(on: boolean): void;
+  readonly practice: PracticeSession;
   /** Apply changed options without recreating the widget. */
   update(next: Partial<ChartWidgetOptions>): void;
   pauseSaving(on?: boolean): void;

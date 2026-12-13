@@ -19,6 +19,7 @@
  *   persist                        localStorage key for saving settings (nothing is saved when omitted)
  *   sample-trades ('true' shows synthetic trade markers, for demos; your own go through `api.chart.trades.set()`)
  *   replay ('false' hides the replay button)
+ *   tester ('false' hides the strategy tester and the trading practice of a replay)
  *   feed                           data feed (only when created from JavaScript; the shared one by default)
  */
 import { Chart } from '../core/Chart.js';
@@ -33,8 +34,12 @@ import { TIMEFRAMES, timeframeById } from '../data/timeframes.js';
 import { ReplayPlayer } from '../replay/ReplayPlayer.js';
 import { barIndexAt } from '../trades/TradeMarkers.js';
 import * as ui from './dom.js';
+import { formulaField } from './formula-field.js';
+import { createPaperTrading } from './paper.js';
+import { money } from './report.js';
 import { ICON, h, menuItem, svg } from './dom.js';
 import { flag, getFeed, list, mountWidget, onLocaleChange, setWidgetLocale } from './shared.js';
+import { createTester } from './tester.js';
 
 const DAY = 86_400_000;
 
@@ -63,6 +68,7 @@ export function createChartWidget(container, options = {}) {
     live: true,
     speed: 20,
     sampleTrades: false,
+    practice: false,
     compare: [],
     layout: null,
     drawings: {},
@@ -95,8 +101,10 @@ export function createChartWidget(container, options = {}) {
   const stage = h('main', { class: 'stage' });
   const dock = h('footer', { class: 'dock' });
   const replayBar = h('nav', { class: 'replay', hidden: true });
+  const practiceBar = h('nav', { class: 'replay practice', hidden: true });
+  const testerPanel = h('section', { class: 'tester', hidden: true, 'aria-label': t('Strategy tester') });
   const floatbar = h('div', { class: 'floatbar' });
-  root.append(mast, strip, replayBar, stage, dock);
+  root.append(mast, strip, replayBar, practiceBar, stage, testerPanel, dock);
   root.lang = state.lang;
 
   // Menus, dialogs and toasts are mounted inside this widget's root.
@@ -156,10 +164,27 @@ export function createChartWidget(container, options = {}) {
   // Synthetic trade markers for the demo. Markers set by the host (api.chart.trades.set) are left alone.
   let samplesShown = false;
 
+  /** Who put the trade markers there, when it was not the host: the strategy tester or the trading practice. */
+  let tradesOwner = null;
+
   function applySampleTrades(data = replayFull ?? chart.data) {
+    if (tradesOwner) return;
     if (state.sampleTrades) chart.trades.set(sampleTrades(data, { precision: chart.main.precision }));
     else if (samplesShown) chart.trades.clear();
     samplesShown = state.sampleTrades;
+  }
+
+  /** The trades of a test or of a practice session take the place of the sample trades while they are shown. */
+  function showTrades(owner, trades) {
+    if (trades) {
+      tradesOwner = owner;
+      samplesShown = false;
+      chart.trades.set(trades);
+    } else if (tradesOwner === owner) {
+      tradesOwner = null;
+      chart.trades.clear();
+      applySampleTrades();
+    }
   }
 
   /** Show times in another zone: an IANA name, an offset in ms, a TimeZone, or nothing for the device's zone. */
@@ -198,6 +223,8 @@ export function createChartWidget(container, options = {}) {
       applySampleTrades(data);
       player = createPlayer();
       seekReplay(at);
+      // Once the new replay stands at the moment: the practice account is rebuilt on its rows up to there.
+      if (paper.active) paper.attach(player);
       if (playing) player.play();
       syncCompares();
       renderTop();
@@ -207,6 +234,7 @@ export function createChartWidget(container, options = {}) {
     }
     chart.setData(data, { keepView, keepZoom });
     applySampleTrades();
+    tester.refresh();
     syncCompares();
     if (state.live && !sym.static) {
       unsubscribe = feed.subscribe(sym.id, tf.id, (bar, isNew) => (isNew ? chart.append(bar) : chart.update(bar)), data);
@@ -366,6 +394,7 @@ export function createChartWidget(container, options = {}) {
     const next = new ReplayPlayer(chart, sources?.length ? { sources, timeframe: tf, utcOffset: feed.utcOffset ?? chart.zone } : { sources: [replayFull] });
     next.speed = replaySpeed === 'real' ? 1000 / next.replay.barMs : replaySpeed;
     next.on('time', renderReplayPosition);
+    next.on('time', () => paper.sync());
     next.on('state', renderReplay);
     next.on('end', renderReplay);
     return next;
@@ -399,17 +428,42 @@ export function createChartWidget(container, options = {}) {
       c.off = null;
     }
     loadToken++;
+    // A test's trades and equity belong to the whole past; a replay shows only part of it.
+    tester.clear();
     replayFull = chart.data;
     player = createPlayer();
     seekReplayBar(Math.max(0, Math.min(replayFull.length - 1, index - 1)));
+    if (state.practice && testing) paper.attach(player);
     renderTop();
     renderReplay();
+  }
+
+  /** Trading practice on the replay: the row of Buy and Sell under the replay bar. */
+  function setPractice(on) {
+    state.practice = !!on && testing;
+    if (player) {
+      if (state.practice && !paper.active) {
+        paper.attach(player);
+        paper.sync();
+      } else if (!state.practice && paper.active) endPractice();
+    }
+    renderReplay();
+    save();
+  }
+
+  function endPractice() {
+    if (!paper.active) return;
+    const report = paper.report();
+    paper.detach();
+    if (tester.reporting) tester.close();
+    if (report?.trades.length) toast(t('Practice session: {pnl} · trades: {n}', { pnl: money(report.stats.netProfit + (report.stats.openPnl || 0), true), n: report.trades.length }));
   }
 
   /** Forget the replay without touching the chart (the caller is about to load data). */
   function dropReplay() {
     setPicking(false);
     if (player) {
+      endPractice();
       player.stop({ restore: false });
       player = null;
       replayFull = null;
@@ -467,6 +521,10 @@ export function createChartWidget(container, options = {}) {
     ui.closeMenus();
     replayBar.hidden = !player && !picking;
     replayBar.setAttribute('aria-label', t('Replay controls'));
+    practiceBar.hidden = !player || !paper.active;
+    practiceBar.setAttribute('aria-label', t('Trading practice'));
+    paper.render();
+    tester.render();
     if (replayBar.hidden) return;
     const exit = h('button', { class: 'btn', title: t('Exit replay'), html: `${svg(ICON.close)}<span class="hide-narrow">${t('Exit')}</span>`, onclick: stopReplay });
     if (!player) {
@@ -495,6 +553,9 @@ export function createChartWidget(container, options = {}) {
       speedBtn,
       scrub,
       clock,
+      testing
+        ? h('button', { class: 'btn' + (paper.active ? ' on' : ''), title: t('Practise trading on the replay: buy and sell against a simulated account'), 'aria-pressed': paper.active, html: `${svg(ICON.trades)}<span class="hide-narrow">${t('Practice')}</span>`, onclick: () => setPractice(!paper.active) })
+        : null,
       exit,
     );
     renderReplayPosition();
@@ -601,6 +662,9 @@ export function createChartWidget(container, options = {}) {
       h('button', { class: 'btn', title: t('Add an indicator'), html: `${svg(ICON.wave)}<span>${t('Indicators')}</span>`, onclick: indicatorDialog }),
       compareBtn,
       rangeBtn,
+      testing
+        ? h('button', { class: 'btn' + (tester.isOpen ? ' on' : ''), title: t('Test a strategy on the past'), 'aria-pressed': tester.isOpen, html: `${svg(ICON.flask)}<span class="hide-narrow">${t('Strategy')}</span>`, onclick: () => tester.toggle() })
+        : null,
       h('div', { class: 'spacer' }),
       h('span', { class: 'label hide-narrow' }, t('Scale')),
       h('div', { class: 'seg' }, mode('linear', t('Linear'), t('Plain values')), mode('log', t('Log'), t('Logarithmic scale')), mode('percent', '%', t('Change since the start of the visible range'))),
@@ -709,6 +773,7 @@ export function createChartWidget(container, options = {}) {
     renderTools();
     renderFloatbar();
     renderReplay();
+    tester.render();
     save();
   });
 
@@ -762,19 +827,21 @@ export function createChartWidget(container, options = {}) {
       for (const [category, items] of groups) {
         list.append(h('h6', null, t(category)));
         for (const def of items) {
-          const active = chart.indicators.filter((i) => i.def === def).length;
+          const active = chart.indicators.filter((i) => i.def.id === def.id).length;
           list.append(
             h(
               'button',
               {
                 class: 'item',
                 onclick: () => {
-                  chart.addIndicator(def.id);
+                  const ind = chart.addIndicator(def.id);
+                  // Something that is nothing until it is written (a formula) goes straight to its settings.
+                  if (def.editOnAdd) return dlg.close(), indicatorSettings(ind);
                   toast(t('Added {name}', { name: t(def.title) }));
                   render();
                 },
               },
-              h('span', { class: 'grow' }, t(def.title), h('small', null, `${t(def.name)} · ${def.overlay ? t('overlay') : t('separate pane')}`)),
+              h('span', { class: 'grow' }, t(def.title), h('small', null, def.description ? t(def.description) : `${t(def.name)} · ${def.overlay ? t('overlay') : t('separate pane')}`)),
               active ? h('span', { class: 'badge' }, t('{n} active', { n: active })) : null,
             ),
           );
@@ -784,7 +851,7 @@ export function createChartWidget(container, options = {}) {
     };
     search.addEventListener('input', render);
     render();
-    openDialog(t('Indicators'), { body: h('div', { style: 'display:contents' }, search, list) });
+    const dlg = openDialog(t('Indicators'), { body: h('div', { style: 'display:contents' }, search, list) });
     search.focus();
   }
 
@@ -792,13 +859,42 @@ export function createChartWidget(container, options = {}) {
 
   function indicatorSettings(ind) {
     const def = ind.def;
-    const form = h('div', { class: 'form' });
+    const params = h('div', { class: 'form' });
+    const colors = h('div', { class: 'form' });
+    const editable = ['int', 'float', 'bool', 'source', 'select', 'formula'];
+    // Inputs that hold the host's own values (type 'data') are not settings.
+    const inputs = Object.entries(def.inputs ?? {}).filter(([, spec]) => editable.includes(spec.type));
+    const buildColors = () => {
+      colors.replaceChildren();
+      const slots = ind.colorSlots(chart.theme);
+      if (slots.length) colors.append(h('h6', null, t('Colors')));
+      for (const slot of slots) {
+        const control = h('input', { type: 'color', value: slot.color, id: `c-${slot.key}` });
+        control.addEventListener('input', () => chart.updateIndicator(ind, null, { [slot.key]: { color: control.value } }));
+        colors.append(h('label', { for: control.id }, slots.length > 1 ? slot.label : t('Line')), h('div', { class: 'field' }, control));
+      }
+      if (!inputs.length && !slots.length) colors.append(h('div', { class: 'muted', style: 'grid-column:1/3;padding:6px 0' }, t('Nothing to configure')));
+    };
     const build = () => {
-      form.replaceChildren();
-      // Inputs that hold the host's own values (type 'data') are not settings.
-      const inputs = Object.entries(def.inputs ?? {}).filter(([, spec]) => ['int', 'float', 'bool', 'source', 'select'].includes(spec.type));
-      if (inputs.length) form.append(h('h6', null, t('Parameters')));
+      params.replaceChildren();
+      if (inputs.length) params.append(h('h6', null, t('Parameters')));
       for (const [key, spec] of inputs) {
+        if (spec.type === 'formula') {
+          // What a formula plots follows from its text, so the colors below are listed again after each change.
+          const field = formulaField({
+            value: ind.inputs[key],
+            label: spec.label ? t(spec.label) : key,
+            rows: 4,
+            onChange: (text) => {
+              if (text === ind.inputs[key]) return;
+              chart.updateIndicator(ind, { [key]: text });
+              buildColors();
+            },
+          });
+          field.el.style.gridColumn = '1 / 3';
+          params.append(field.el);
+          continue;
+        }
         let control;
         if (spec.type === 'int' || spec.type === 'float') {
           control = h('input', { type: 'number', min: spec.min, max: spec.max, step: spec.step ?? (spec.type === 'int' ? 1 : 'any'), value: ind.inputs[key] });
@@ -817,20 +913,13 @@ export function createChartWidget(container, options = {}) {
         }
         const id = `in-${key}`;
         control.id = id;
-        form.append(h('label', { for: id }, spec.label ? t(spec.label) : key), h('div', { class: 'field' }, control));
+        params.append(h('label', { for: id }, spec.label ? t(spec.label) : key), h('div', { class: 'field' }, control));
       }
-      const slots = ind.colorSlots(chart.theme);
-      if (slots.length) form.append(h('h6', null, t('Colors')));
-      for (const slot of slots) {
-        const control = h('input', { type: 'color', value: slot.color, id: `c-${slot.key}` });
-        control.addEventListener('input', () => chart.updateIndicator(ind, null, { [slot.key]: { color: control.value } }));
-        form.append(h('label', { for: control.id }, slots.length > 1 ? slot.label : t('Line')), h('div', { class: 'field' }, control));
-      }
-      if (!inputs.length && !slots.length) form.append(h('div', { class: 'muted', style: 'grid-column:1/3;padding:6px 0' }, t('Nothing to configure')));
+      buildColors();
     };
     build();
     const dlg = openDialog(t('{name} settings', { name: t(def.title) }), {
-      body: h('div', { class: 'body' }, form),
+      body: h('div', { class: 'body' }, params, colors),
       footer: [
         h(
           'button',
@@ -838,7 +927,8 @@ export function createChartWidget(container, options = {}) {
             class: 'btn outline',
             onclick: () => {
               ind.styles = {};
-              chart.updateIndicator(ind, Object.fromEntries(Object.entries(def.inputs ?? {}).map(([k, s]) => [k, s.default])));
+              // Values the host handed in (an equity curve, a benchmark) are not settings: they stay.
+              chart.updateIndicator(ind, Object.fromEntries(Object.entries(def.inputs ?? {}).filter(([, s]) => s.type !== 'data').map(([k, s]) => [k, s.default])));
               build();
             },
           },
@@ -848,6 +938,7 @@ export function createChartWidget(container, options = {}) {
         h('button', { class: 'btn primary', onclick: () => dlg.close() }, t('Close')),
       ],
     });
+    params.querySelector('textarea')?.focus();
   }
 
   /* ───────────── Drawing tools (bottom dock) ───────────── */
@@ -1015,6 +1106,37 @@ export function createChartWidget(container, options = {}) {
     if (file) importCsv(file);
   });
 
+  /* ───────────── Strategy tester and trading practice ───────────── */
+
+  const testing = flag(options.tester ?? true);
+  const tester = createTester({
+    chart,
+    feed,
+    state,
+    panel: testerPanel,
+    fullData: () => replayFull ?? chart.data,
+    showTrades: (trades) => showTrades('tester', trades),
+    blocked: () => (player || picking ? t('Leave the replay to run a test: a test covers the whole past') : null),
+    openMenu,
+    openDialog,
+    toast,
+    save,
+    onToggle: () => renderTop(),
+  });
+  const paper = createPaperTrading({
+    chart,
+    bar: practiceBar,
+    account: () => {
+      const tick = 10 ** -chart.main.precision;
+      const c = tester.config;
+      return { capital: Math.max(1, Number(c.capital) || 100_000), commission: Math.max(0, Number(c.commission) || 0) / 100, slippage: Math.max(0, Number(c.slippage) || 0) * tick, tickSize: tick };
+    },
+    showTrades: (trades) => showTrades('practice', trades),
+    onChange: () => tester.reporting && tester.show(paper.report()),
+    onReport: () => (tester.reporting ? tester.close() : tester.show(paper.report())),
+    toast,
+  });
+
   /* ───────────── Event wiring ───────────── */
 
   chart.on('tool', renderTools);
@@ -1070,6 +1192,11 @@ export function createChartWidget(container, options = {}) {
     startReplay,
     stopReplay,
     replay: () => player,
+    /** The strategy tester (see src/widgets/tester.js): `tester.run()` runs the chosen strategy and returns the result. Null with `tester: false`. */
+    tester: testing ? tester : null,
+    /** Trading practice on a replay: `setPractice(true)` shows its controls; `practice` is the session (`buy()`, `sell()`, `close()`, `broker`). */
+    setPractice,
+    practice: paper,
     /** Apply changed attributes (options) without recreating the widget. */
     update(next) {
       if (next.symbol && next.symbol !== state.symbol) setSymbol(next.symbol);
@@ -1089,6 +1216,7 @@ export function createChartWidget(container, options = {}) {
     destroy() {
       clearTimeout(saveTimer);
       player?.stop({ restore: false });
+      paper.destroy();
       cancelAnimationFrame(compareFrame);
       for (const c of compares.values()) c.off?.();
       unsubscribe?.();

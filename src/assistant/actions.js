@@ -9,9 +9,10 @@
  * Results use the MCP content shape ({ type: 'text', text } / { type: 'image', data, mimeType }), which is what the
  * bridge hands back to Claude Code.
  */
-import { drawingTools, indicators as indicatorDefs, seriesTypes } from '../core/Registry.js';
+import { drawingTools, indicators as indicatorDefs, seriesTypes, strategies } from '../core/Registry.js';
 import { offsetAt, wallToUtc } from '../core/timezone.js';
 import { TIMEFRAMES, timeframeById } from '../data/timeframes.js';
+import { FORMULA_FUNCTIONS, FORMULA_SERIES } from '../formula/Formula.js';
 import { BUY_IMBALANCE, SELL_IMBALANCE, findImbalances, niceTicks, rowPrice, stackedImbalances } from '../orderflow/footprint.js';
 import { OrderFlow } from '../orderflow/OrderFlow.js';
 import { TOOLS } from './schema.js';
@@ -98,6 +99,13 @@ export function checkInput(schema, value, path = 'input') {
 
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] });
 const fail = (message) => ({ content: [{ type: 'text', text: message }], isError: true });
+
+/** What went wrong, and for a formula where: the place is what lets the text be corrected. */
+const where = (e) => {
+  let message = e?.message || String(e);
+  if (e?.rule && message.startsWith(`${e.rule}: `)) message = message.slice(e.rule.length + 2); // a RuleError names its rule first
+  return Number.isFinite(e?.line) ? `${message} (line ${e.line}, column ${e.col})` : message;
+};
 
 /** A color for the chart: palette indices stay numbers, anything else is a CSS color string. */
 const colorOf = (value) => (/^\d+$/.test(String(value)) ? Number(value) : String(value));
@@ -189,6 +197,38 @@ export function createActions(widget) {
           plots: def.plots.filter((p) => p.key && p.type !== 'custom').map((p) => p.key),
         })),
       drawingTools: drawingTools.list().map((tool) => ({ id: tool.id, points: tool.points })),
+      // What a formula (the 'formula' indicator's expr, and the rules of a backtest) can be written with.
+      formula: {
+        series: FORMULA_SERIES.map((item) => item.name),
+        functions: FORMULA_FUNCTIONS.map((fn) => fn.signature),
+        syntax: 'x[n] is x n bars ago (n >= 0: a formula cannot look ahead) · + - * / % ^ · < <= > >= == != · and or not · c ? a : b · one statement per line; `name = expr` defines a variable, a bare expression is an output',
+      },
+      strategies: strategies
+        .list()
+        .filter((def) => !def.hidden)
+        .map((def) => ({
+          id: def.id,
+          description: def.description ?? def.title ?? def.name,
+          inputs: Object.fromEntries(Object.entries(def.inputs ?? {}).map(([key, spec]) => [key, spec.options ? { default: spec.default, options: spec.options.map((o) => o[0] ?? o) } : spec.default])),
+        })),
+    };
+  }
+
+  /** The practice account in a few numbers (null when no practice is on). */
+  function account() {
+    const practice = widget.practice;
+    const broker = practice?.active ? practice.broker : null;
+    if (!broker) return null;
+    const { qty, avgPrice, side } = broker.position;
+    return {
+      position: side === 'flat' ? 'flat' : { side, qty: Math.abs(qty), avgPrice: +price(avgPrice) },
+      ...(broker.stop != null ? { stop: +price(broker.stop) } : {}),
+      ...(broker.target != null ? { target: +price(broker.target) } : {}),
+      equity: +num(broker.equity, 2),
+      profit: +num(broker.equity - broker.capital, 2),
+      openProfit: +num(broker.unrealized, 2),
+      waitingOrders: broker.orders.length,
+      fills: broker.fills.length,
     };
   }
 
@@ -220,6 +260,10 @@ export function createActions(widget) {
       replay: player ? { at: iso(player.time), playing: !!player.playing, done: !!player.done } : null,
       display: { theme: state.theme, scheme: state.scheme, language: state.lang },
     };
+    const tested = widget.tester?.result;
+    if (tested) out.backtest = { strategy: tested.title, netProfitPct: +num(tested.stats.netProfitPct, 2), trades: tested.stats.trades };
+    const practising = account();
+    if (practising) out.practice = practising;
     // Whether get_order_flow has anything to read, without building it (the feed makes it on first use).
     if ((typeof feed.orderFlow === 'function' && !sym?.static) || chart.orderflow?.hasTrades || chart.orderflow?.hasBook) out.orderFlow = 'recent hours: get_order_flow';
     if (tf?.ticks === 1) out.note = 'raw ticks: open = high = low = close';
@@ -514,6 +558,136 @@ export function createActions(widget) {
     return text({ replay: player ? { at: iso(player.time), playing: !!player.playing } : null, last: lastBar() });
   }
 
+  /* ───── Testing a strategy, and trading practice ───── */
+
+  /** How the tester's settings hold a stop or a target, from the forms the tool takes. */
+  function distance(value, fallback) {
+    if (!value) return { ...fallback, kind: 'none' };
+    if (Number(value.percent) > 0) return { ...fallback, kind: 'percent', value: Number(value.percent) };
+    if (Number(value.atr) > 0) {
+      const length = Math.round(Number(value.length) || 14);
+      return length === 14 ? { ...fallback, kind: 'atr', value: Number(value.atr) } : { ...fallback, kind: 'formula', formula: `${Number(value.atr)} * atr(${length})` };
+    }
+    if (typeof value.formula === 'string' && value.formula.trim()) return { ...fallback, kind: 'formula', formula: value.formula };
+    throw new Error('a stop or target is { "percent": n }, { "atr": n } or { "formula": "…" }');
+  }
+
+  /** Why a value cannot be an input of this kind (it would be saved in the tester's settings), or null. */
+  function inputProblem(spec, value) {
+    if (spec.type === 'int' || spec.type === 'float') {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return 'must be a number';
+      if (spec.type === 'int' && !Number.isInteger(value)) return 'must be a whole number';
+      if (value < (spec.min ?? -Infinity) || value > (spec.max ?? Infinity)) return `must be from ${spec.min ?? 'any'} to ${spec.max ?? 'any'}`;
+    } else if (spec.type === 'bool') {
+      if (typeof value !== 'boolean') return 'must be true or false';
+    } else if (spec.options) {
+      const ids = spec.options.map((o) => o[0] ?? o);
+      if (!ids.includes(value)) return `must be one of ${ids.join(', ')}`;
+    }
+    return null;
+  }
+
+  const rounded = (v) => (typeof v === 'number' && Number.isFinite(v) ? +v.toPrecision(6) : v === Infinity ? 'infinite' : null);
+
+  function backtest({ action = 'run', rules, strategy, inputs, from, to, capital, size, commission, slippage, shorts, trades: listed = 20 }) {
+    const tester = widget.tester;
+    if (!tester) return fail('this chart has no strategy tester');
+    if (action === 'close') {
+      tester.close();
+      return text('the test was taken off the chart');
+    }
+    if (!rules === !strategy) return fail('give either `rules` or a `strategy`');
+    const config = tester.config;
+    // The panel is set to what is run, so the person can change a number and run it again; a run that fails leaves it as it was.
+    const before = JSON.stringify(config);
+    try {
+      if (strategy) {
+        if (!strategies.has(strategy)) return fail(`no strategy ${strategy}; there are ${strategies.list().map((def) => def.id).join(', ')}`);
+        const def = strategies.get(strategy);
+        const unknown = Object.keys(inputs ?? {}).filter((key) => !def.inputs?.[key]);
+        if (unknown.length) return fail(`${strategy} has no input ${unknown.join(', ')}; it takes ${Object.keys(def.inputs ?? {}).join(', ') || 'none'}`);
+        for (const [key, value] of Object.entries(inputs ?? {})) {
+          const problem = inputProblem(def.inputs[key], value);
+          if (problem) return fail(`${strategy}.${key} ${problem}`);
+        }
+        config.strategy = strategy;
+        config.inputs[strategy] = { ...inputs };
+      } else {
+        config.strategy = 'rules';
+        config.rules = { long: rules.long ?? '', exit: rules.exit ?? '', short: rules.short ?? '', cover: rules.cover ?? '', stop: distance(rules.stop, config.rules.stop), target: distance(rules.target, config.rules.target) };
+      }
+      if (capital !== undefined) config.capital = capital;
+      if (size) Object.assign(config, { sizeType: size.type, sizeValue: size.value });
+      if (commission !== undefined) config.commission = commission;
+      if (slippage !== undefined) config.slippage = slippage;
+      if (shorts !== undefined) config.shorts = shorts;
+      config.range = 'all';
+      const span = {};
+      if (from !== undefined) span.from = time(from);
+      if (to !== undefined) span.to = time(to);
+      const result = tester.test(Object.keys(span).length ? span : null);
+      const stats = {};
+      for (const [key, value] of Object.entries(result.stats)) stats[key] = /From$|To$/.test(key) ? iso(value) : rounded(value);
+      const head = {
+        strategy: strategy ?? 'rules',
+        ...(strategy ? { inputs: result.strategy?.inputs } : { rules }),
+        symbol: state.symbol,
+        timeframe: state.tf,
+        from: iso(result.from),
+        to: iso(result.to),
+        bars: result.bars,
+        capital: config.capital,
+        costs: { commissionPercent: config.commission, slippageTicks: config.slippage },
+        stats,
+        final: { equity: rounded(result.final?.equity), position: result.final?.position?.side ?? 'flat' },
+      };
+      const all = result.trades;
+      const lines = [JSON.stringify(head)];
+      if (listed > 0 && all.length) {
+        lines.push(`# the latest ${Math.min(listed, all.length)} of ${all.length} trades`, 'n,side,entry_time,entry_price,exit_time,exit_price,qty,pnl,pnl_pct,left_by');
+        for (let k = Math.max(0, all.length - listed); k < all.length; k++) {
+          const tr = all[k];
+          lines.push([k + 1, tr.side, iso(tr.entry.time), price(tr.entry.price), tr.exit ? iso(tr.exit.time) : 'open', tr.exit ? price(tr.exit.price) : '', num(tr.qty), tr.exit ? num(tr.pnl, 2) : '', tr.exit ? num(tr.pnlPct, 2) : '', tr.exitReason ?? ''].join(','));
+        }
+      }
+      return text(lines.join('\n'));
+    } catch (e) {
+      Object.assign(config, JSON.parse(before));
+      tester.render();
+      return fail(e?.rule ? `rules.${e.rule}: ${where(e)}` : where(e));
+    }
+  }
+
+  function practice({ action, qty, price: level }) {
+    if (!widget.replay()) return fail("no replay is on; start one with the replay tool (action 'start'), then trade on it");
+    if (!widget.practice || !widget.setPractice) return fail('this chart has no trading practice');
+    if (action === 'end') {
+      widget.setPractice(false);
+      return text('practice ended; the replay is still on');
+    }
+    const session = widget.practice;
+    // Only an order starts a session: asking how things stand, or for a level, leaves the chart as it is.
+    if (!session.active) {
+      if (action === 'status') return text({ at: iso(widget.replay().time), practice: 'off', note: "nothing has been traded: 'buy' or 'sell' starts a session" });
+      if (action !== 'buy' && action !== 'sell') return fail(`a ${action} belongs to a position, and no practice session is on`);
+      widget.setPractice(true);
+      if (!session.active) return fail('trading practice is switched off on this chart');
+    }
+    if ((action === 'buy' || action === 'sell') && qty !== undefined && !(qty > 0)) return fail('the quantity must be above zero');
+    if (action === 'buy') session.buy(qty);
+    else if (action === 'sell') session.sell(qty);
+    else if (action === 'close') {
+      if (session.broker.position.side === 'flat') return fail('there is no position to close');
+      session.close();
+    } else if (action === 'stop' || action === 'target') {
+      if (session.broker.position.side === 'flat') return fail(`a ${action} belongs to a position, and the account is flat`);
+      if (action === 'stop') session.setStop(level ?? null);
+      else session.setTarget(level ?? null);
+    }
+    const note = action === 'buy' || action === 'sell' || action === 'close' ? { note: 'the order fills on the next price: step or play the replay' } : {};
+    return text({ at: iso(widget.replay().time), ...account(), ...note });
+  }
+
   const handlers = {
     get_chart_state: (input) => text(snapshot(input)),
     get_bars: (input) => text(barsCsv(input)),
@@ -535,6 +709,8 @@ export function createActions(widget) {
     set_display: setDisplay,
     compare,
     replay,
+    backtest,
+    practice,
   };
 
   /** Run one tool. Never throws: a failure comes back as isError with the reason, for Claude to read. */
@@ -682,7 +858,7 @@ export function createActions(widget) {
     try {
       return await handler(input ?? {});
     } catch (e) {
-      return fail(e?.message || String(e));
+      return fail(where(e));
     }
   }
 

@@ -29,7 +29,7 @@ const COMMON = ['theme', 'scheme', 'lang', 'time-zone'];
 
 /** List of widgets (used e.g. by the page that generates embed code). */
 export const WIDGETS = [
-  { id: 'chart', tag: 'kiseki-chart', create: createChartWidget, attributes: ['symbol', 'timeframe', 'type', 'indicators', 'live', 'speed', 'hide', 'symbol-change', 'persist', 'sample-trades', 'replay', ...COMMON] },
+  { id: 'chart', tag: 'kiseki-chart', create: createChartWidget, attributes: ['symbol', 'timeframe', 'type', 'indicators', 'live', 'speed', 'hide', 'symbol-change', 'persist', 'sample-trades', 'replay', 'tester', ...COMMON] },
   { id: 'summary', tag: 'kiseki-summary', create: createSummaryWidget, attributes: ['symbols', 'symbol', 'range', 'type', 'live', ...COMMON] },
   { id: 'price-card', tag: 'kiseki-price-card', create: createPriceCardWidget, attributes: ['symbol', 'range', 'live', ...COMMON] },
   { id: 'ribbon', tag: 'kiseki-ribbon', create: createRibbonWidget, attributes: ['symbols', 'speed', 'mode', 'target', ...COMMON] },

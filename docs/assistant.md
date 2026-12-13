@@ -83,6 +83,9 @@ Some things to ask:
 - "Draw horizontal lines at the swing highs and lows of the last two weeks, then look at the chart to check them"
 - "Is the RSI diverging from the price here?"
 - "Replay from a week ago at 10 bars a second"
+- "Show me where the close is above the 200-bar average and the 3-bar RSI is under 15"
+- "Test buying a break of the 20-bar high and leaving below the 10-bar low, with a 2 ATR stop. Then try it on 4h"
+- "Start a replay a month back, buy, and put a stop one percent under the entry"
 
 The symbols in the demo are synthetic, and Claude says so; it does not give advice to buy or sell.
 
@@ -100,6 +103,16 @@ go both ways as ISO 8601 in the chart's time zone.
 | `capture_chart`: a picture of the chart as it is on screen | `add_price_line`, `remove_price_line` |
 | `get_order_flow`: buying and selling per bar, a bar's footprint (with imbalances), the order book (the last hours of trading) | `set_view` (a time range, the last N bars, a moment, fit all), `set_price_scale` (linear, log, percent, auto) |
 | | `set_display` (theme, language, time zone, live updates, sample trades), `compare`, `replay` |
+| | `backtest`: test rules written as formulas, or a registered strategy, and get the statistics and the trades back |
+| | `practice`: buy, sell, close, and place a stop or a target on a replay's simulated account |
+
+Claude can also write [formulas](specification.md#formulas): `add_indicator` with the id `formula` and
+`{ expr: 'ema(close, 20) - ema(close, 50)' }` puts a typed indicator on the chart, and `backtest` takes its rules in the
+same language (the catalog lists the series and functions). A formula is parsed, never run as code, so what Claude
+writes can do nothing but compute over the bars. A backtest's result appears on the chart and in the strategy tester,
+set to what was run, so you can change a number and run it again yourself; Claude is told to report the figures as
+they are and that a test of the past is not a forecast. Trading in `practice` is against the simulated account of a
+replay only: there is no tool that reaches a real account, because there is none in the chart.
 
 The tools are defined once in `src/assistant/schema.js` and carried out in the page by `src/assistant/actions.js`, through
 the widget's public API. Claude Code's own tools (files, shell, web) are not given to it: it can only work the chart.

@@ -370,13 +370,9 @@ export class Chart extends EventEmitter {
    * @param {object} [styles] per-plot appearance { [plotKey]: { color, width } }
    */
   addIndicator(id, inputs = {}, styles = null) {
-    const def = indicatorDefs.get(id);
+    const def = this.#definition(id, inputs);
     const ind = new Indicator(def, inputs, styles ?? this.#autoStyle(def));
-    let pane = this.panes[0];
-    if (!def.overlay) {
-      pane = new Pane(ind.id, SUB_PANE_WEIGHT);
-      this.panes.push(pane);
-    }
+    const pane = this.#paneFor(ind);
     pane.add(ind);
     ind.attach(this, pane);
     ind.setData(this.data);
@@ -417,6 +413,33 @@ export class Chart extends EventEmitter {
     this.invalidate();
   }
 
+  /**
+   * The definition an indicator runs on: the registered one, or the one it makes for these inputs when its
+   * plots depend on them (`specialize`, see Indicator.js; a formula is the built-in example).
+   */
+  #definition(id, inputs) {
+    const def = indicatorDefs.get(id);
+    if (typeof def.specialize !== 'function') return def;
+    const filled = {};
+    for (const [key, spec] of Object.entries(def.inputs ?? {})) filled[key] = inputs?.[key] ?? spec.default;
+    return def.specialize(filled);
+  }
+
+  /** The main pane for an overlay, a new pane of its own otherwise. */
+  #paneFor(ind) {
+    if (ind.def.overlay) return this.panes[0];
+    const pane = new Pane(ind.id, SUB_PANE_WEIGHT);
+    this.panes.push(pane);
+    return pane;
+  }
+
+  #dropPane(pane) {
+    if (pane === this.panes[0] || pane.items.length) return;
+    this.panes.splice(this.panes.indexOf(pane), 1);
+    // Do not leave the crosshair pointing at a pane that no longer exists.
+    if (this.crosshair.pane === pane) this.clearCrosshair();
+  }
+
   /** Give single-line overlays an unused categorical color so lines of the same color do not pile up. */
   #autoStyle(def) {
     const lines = def.plots.filter((p) => p.type === 'line');
@@ -439,11 +462,7 @@ export class Chart extends EventEmitter {
     if (i < 0) return;
     this.indicators.splice(i, 1);
     ind.pane.remove(ind);
-    if (ind.pane !== this.panes[0] && !ind.pane.items.length) {
-      this.panes.splice(this.panes.indexOf(ind.pane), 1);
-      // Do not leave the crosshair pointing at a pane that no longer exists.
-      if (this.crosshair.pane === ind.pane) this.clearCrosshair();
-    }
+    this.#dropPane(ind.pane);
     this.#structureChanged();
   }
 
@@ -452,10 +471,33 @@ export class Chart extends EventEmitter {
     this.#structureChanged();
   }
 
-  /** Call after changing parameters or colors. */
+  /**
+   * Call after changing parameters or colors. An indicator whose plots depend on its inputs (a formula) is given
+   * its new definition here and moves to the pane that definition asks for; inputs it refuses throw, and the
+   * indicator stays as it was.
+   */
   updateIndicator(ind, inputs = null, styles = null) {
+    const special = inputs && indicatorDefs.has(ind.def.id) && typeof indicatorDefs.get(ind.def.id).specialize === 'function';
+    const def = special ? this.#definition(ind.def.id, { ...ind.inputs, ...inputs }) : null;
     if (styles) for (const [key, style] of Object.entries(styles)) ind.setStyle(key, style);
-    if (inputs) ind.setInputs(inputs);
+    if (def) {
+      const moved = def.overlay !== ind.def.overlay;
+      ind.redefine(def, inputs);
+      if (moved && this.indicators.includes(ind)) {
+        const before = ind.pane;
+        before.remove(ind);
+        const pane = this.#paneFor(ind);
+        pane.add(ind);
+        ind.attach(this, pane);
+        this.#dropPane(before);
+        // A pane of its own is new and comes last, so the indicator does too: a saved layout restores the panes
+        // in the order of the indicators.
+        if (!def.overlay) {
+          this.indicators.splice(this.indicators.indexOf(ind), 1);
+          this.indicators.push(ind);
+        }
+      }
+    } else if (inputs) ind.setInputs(inputs);
     this.#structureChanged();
   }
 
@@ -1226,7 +1268,12 @@ export class Chart extends EventEmitter {
     if (state.scaleMode) this.setScaleMode(state.scaleMode);
     for (const s of state.indicators ?? []) {
       if (!indicatorDefs.has(s.id)) continue;
-      const ind = this.addIndicator(s.id, s.inputs, s.styles ?? {});
+      let ind;
+      try {
+        ind = this.addIndicator(s.id, s.inputs, s.styles ?? {});
+      } catch {
+        continue; // saved inputs the definition no longer accepts (a formula from an older version)
+      }
       if (s.visible === false) this.setIndicatorVisible(ind, false);
     }
     if (state.drawings) this.drawings.restore(state.drawings);

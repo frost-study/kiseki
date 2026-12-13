@@ -142,6 +142,63 @@ const SHOTS = {
     await page.shot('trades.png', clip);
     await page.close();
   },
+
+  /** The strategy tester: a rule's trades on the chart, the equity in its pane, the statistics and the trades. */
+  async tester(cdp) {
+    const page = await openPage(cdp, { width: 1200, height: 780 });
+    await page.goto('/?lang=en&symbol=FABLE&tf=4h');
+    await page.until('window.kiseki?.chart?.data?.length > 100');
+    await page.eval(`(() => {
+      const k = window.kiseki;
+      k.pauseSaving(true);
+      k.setLive(false);
+      const c = k.chart;
+      for (const ind of [...c.indicators]) c.removeIndicator(ind);
+      c.addIndicator('formula', { expr: 'highest(high, 20)[1]\\nlowest(low, 10)[1]' });
+      const t = k.tester.config;
+      t.strategy = 'rules';
+      Object.assign(t.rules, { long: 'crossover(close, highest(high, 20)[1])', exit: 'crossunder(close, lowest(low, 10)[1])', short: '', cover: '' });
+      t.rules.stop = { kind: 'atr', value: 2, formula: '' };
+      t.rules.target = { kind: 'none', value: 4, formula: '' };
+      Object.assign(t, { capital: 100000, sizeType: 'percent', sizeValue: 100, commission: 0.05, slippage: 1, shorts: false, range: 'all' });
+      k.tester.run();
+      c.showLastBars(170);
+      return true;
+    })()`);
+    await page.shot('tester.png');
+    await page.close();
+  },
+
+  /** Trading practice on a replay: a long position with its stop and its target as lines, after an earlier trade. */
+  async practice(cdp) {
+    const page = await openPage(cdp, { width: 1200, height: 640 });
+    await page.goto('/?lang=en&symbol=MYTH/USD&tf=15m');
+    await page.until('window.kiseki?.chart?.data?.length > 100');
+    await page.eval(`(() => {
+      const k = window.kiseki;
+      k.pauseSaving(true);
+      k.setLive(false);
+      const c = k.chart;
+      for (const ind of [...c.indicators]) c.removeIndicator(ind);
+      c.addIndicator('ema', { length: 20 });
+      k.startReplay(c.data.length - 260);
+      k.setPractice(true);
+      const p = k.practice;
+      const player = k.replay();
+      const step = (n) => { for (let i = 0; i < n; i++) player.stepBar(); };
+      // One round trip first, then a position that is still open.
+      p.buy(2); step(14); p.close(); step(9);
+      p.buy(2); step(2);
+      const at = p.broker.position.avgPrice;
+      p.setStop(Math.round(at * 0.992 * 10) / 10);
+      p.setTarget(Math.round(at * 1.015 * 10) / 10);
+      step(7);
+      c.showLastBars(110);
+      return true;
+    })()`);
+    await page.shot('practice.png');
+    await page.close();
+  },
 };
 
 const filter = process.argv[2] ?? '';

@@ -370,6 +370,7 @@ export class Registry<T = any> {
 export const seriesTypes: Registry<typeof Series>;
 export const indicators: Registry<IndicatorDefinition>;
 export const drawingTools: Registry<DrawingTool>;
+export const strategies: Registry<StrategyDefinition>;
 export const figureTypes: Registry<typeof Figure>;
 export const markTypes: Registry<MarkType>;
 
@@ -401,7 +402,8 @@ export class Series {
 /* ───────────── Indicators ───────────── */
 
 export interface IndicatorInput {
-  type: 'int' | 'float' | 'bool' | 'source' | 'select' | 'data' | (string & {});
+  /** 'formula' is text in the formula language (see compileFormula), edited with a field that checks it. */
+  type: 'int' | 'float' | 'bool' | 'source' | 'select' | 'data' | 'formula' | (string & {});
   label?: string;
   default?: any;
   min?: number;
@@ -466,6 +468,10 @@ export interface IndicatorPlot {
   /** `true` makes the values of `key` part of the price range; a function returns the range itself. */
   range?: boolean | ((ctx: CalcContext, self: PlotSelf, range: { min: number; max: number }, a: number, b: number) => { min: number; max: number } | null);
   colorable?: boolean;
+  /** calc() assigns its own array to out[key] instead of filling one the indicator allocates. */
+  external?: boolean;
+  /** The value's text in the legend (instead of the indicator's number format). */
+  format?(value: number): string;
   draw?(view: View, ctx: CalcContext, self: PlotSelf): void;
   last?(ctx: CalcContext, self: PlotSelf, theme: Theme): { value: number; color: string; line?: boolean } | null;
 }
@@ -480,10 +486,13 @@ export interface IndicatorDefinition {
   id: string;
   name: string;
   title?: string;
+  /** One line about what it shows, for the list of indicators. */
+  description?: string;
   category?: string;
   /** Overlay on the main pane (false gives it a pane of its own). */
   overlay?: boolean;
-  precision?: number | 'inherit' | 'volume';
+  /** 'auto' picks the digits from the size of each value. */
+  precision?: number | 'inherit' | 'volume' | 'auto';
   scale?: { id: string; top?: number; bottom?: number };
   behind?: boolean;
   inputs?: Record<string, IndicatorInput>;
@@ -496,6 +505,13 @@ export interface IndicatorDefinition {
   hidden?: boolean;
   /** Not part of chart.serialize(). */
   transient?: boolean;
+  /** A host opens the settings right after adding it (there is something to type first). */
+  editOnAdd?: boolean;
+  /**
+   * The definition for these inputs, when the plots or the pane depend on them (a formula's outputs). Called
+   * when the indicator is added and whenever its inputs change; it may throw to refuse the inputs.
+   */
+  specialize?(inputs: Record<string, any>): IndicatorDefinition;
   guides?: number[];
   zone?: [number, number];
   calc(ctx: CalcContext): void;
@@ -515,6 +531,8 @@ export class Indicator {
   chart: Chart | null;
   readonly title: string;
   setInputs(inputs: Record<string, any>): void;
+  /** Swap the definition (and optionally the inputs), keeping the id and the styles. The chart does this for `specialize`. */
+  redefine(def: IndicatorDefinition, inputs?: Record<string, any> | null): void;
   setStyle(key: string, style: PlotStyle): void;
   format(value: number): string;
   legend(i: number, theme: Theme): LegendEntry[];
@@ -1144,6 +1162,416 @@ export class ReplayPlayer extends EventEmitter {
   tick(dt: number): number;
   /** Leave the replay; the chart gets back the data it showed before unless `restore` is false. */
   stop(options?: { restore?: boolean }): void;
+}
+
+/* ───────────── Formulas ───────────── */
+
+export interface FormulaOutput {
+  /** The key of the output's array in `run.out`. */
+  key: string;
+  /** Its name: the variable it was assigned to, or its own text. */
+  name: string;
+  /** A condition is stored as 1 (true), 0 (false) or NaN (unknown). */
+  type: 'number' | 'bool';
+  /** Whether the values are prices (they belong on the price scale) or something else (a pane of their own). */
+  scale: 'price' | 'other';
+}
+
+/** A formula bound to buffers: update it as the data grows. */
+export interface FormulaRun {
+  readonly outputs: FormulaOutput[];
+  readonly out: Record<string, Float64Array>;
+  /**
+   * Work out rows [from, n). Rows before `from` are trusted as earlier results, so pass 0 after the data was
+   * replaced, prepended to, or the zone changed.
+   */
+  update(data: BarData, from?: number, n?: number, env?: { zone?: Zone }): void;
+}
+
+export interface Formula {
+  readonly source: string;
+  readonly outputs: FormulaOutput[];
+  /** The built-in series the formula reads. */
+  readonly uses: string[];
+  /** How many earlier bars a value can depend on (Infinity for running calculations such as ema). */
+  readonly lookback: number;
+  readonly nodeCount: number;
+  bind(): FormulaRun;
+}
+
+/**
+ * Compile a formula: an expression over the bars such as `crossover(close, highest(high, 20)[1])`. The text is
+ * parsed by hand and never run as code, its size is limited, and it cannot reach a later bar.
+ */
+export function compileFormula(source: string, limits?: { maxLength?: number; maxNodes?: number; maxOutputs?: number }): Formula;
+
+export class FormulaError extends Error {
+  /** The message with `{name}` placeholders, for translation, and what goes in them. */
+  template: string;
+  params: Record<string, any>;
+  /** Where in the text: offsets, and the line and column (from 1). */
+  pos: number;
+  end: number;
+  line: number;
+  col: number;
+}
+
+export const FORMULA_FUNCTIONS: readonly { name: string; signature: string; description: string; category: string }[];
+export const FORMULA_SERIES: readonly { name: string; description: string }[];
+/** The indicator definition for a formula: `{ expr, pane?: 'auto' | 'price' | 'own' }`. Throws a FormulaError. */
+export function formulaDefinition(inputs: { expr: string; pane?: 'auto' | 'price' | 'own' }): IndicatorDefinition;
+
+/* ───────────── Backtesting ───────────── */
+
+export interface BrokerOptions {
+  /** Starting cash (default 10000). */
+  capital?: number;
+  /** Fraction of each fill's notional (0.001 = 0.1 %). */
+  commission?: number;
+  /** Fixed cost per fill. */
+  fee?: number;
+  /** Price units against you on market and stop fills. */
+  slippage?: number;
+  /** Fill prices are rounded to this. */
+  tickSize?: number;
+  /** false: a sell never takes the position below zero. */
+  allowShort?: boolean;
+}
+
+/** A distance from the entry's fill price: in price units, or in percent of that price. */
+export type AttachedLevel = { distance: number } | { percent: number };
+
+export interface OrderInput {
+  side: 'buy' | 'sell';
+  qty: number;
+  type?: 'market' | 'limit' | 'stop';
+  /** The limit or the stop price. */
+  price?: number;
+  tag?: string | null;
+  /** Never increase or reverse the position. */
+  reduceOnly?: boolean;
+  /** A protective stop and target set the moment this order opens (or reverses) a position, from its fill price. */
+  attach?: { stop?: AttachedLevel | null; target?: AttachedLevel | null } | null;
+}
+
+export interface Order extends OrderInput {
+  id: number;
+  status: 'working' | 'filled' | 'cancelled' | 'rejected';
+  submitted: Time;
+  filled?: { time: Time; price: number; qty: number };
+  /** Why it was rejected or cancelled (English; see ORDER_REASONS). */
+  reason?: string;
+}
+
+export interface Fill {
+  time: Time;
+  price: number;
+  side: 'buy' | 'sell';
+  qty: number;
+  tag: string | null;
+  orderId: number | null;
+  cost: number;
+  /** 'market' | 'limit' | 'stop' | 'protective stop' | 'target' */
+  reason: string;
+}
+
+/** A round trip, in the shape chart.trades.set() takes. An open one has no exit and is valued at the last price. */
+export interface BrokerTrade {
+  side: 'long' | 'short';
+  qty: number;
+  entry: { time: Time; price: number };
+  exit?: { time: Time; price: number };
+  /** Net of the costs of both legs. */
+  pnl: number;
+  pnlPct: number;
+  cost: number;
+  /** The worst and the best move while it was open, per unit, as non-negative prices. */
+  mae: number;
+  mfe: number;
+  /** The tag of the order that opened it, and of the one that closed it (null for the stop and the target). */
+  tag: string | null;
+  /** How the closing fill came about: 'market' | 'limit' | 'stop' | 'protective stop' | 'target'. */
+  exitReason: string | null;
+  exitTag: string | null;
+}
+
+export interface BrokerPosition {
+  /** Signed: + long, − short. */
+  qty: number;
+  avgPrice: number;
+  side: 'long' | 'short' | 'flat';
+}
+
+export const ORDER_REASONS: Readonly<Record<string, string>>;
+
+/**
+ * A simulated account. It fills orders on prices that really traded, and never on one it saw before the order
+ * existed. Feed it the finest data there is: ticks with onPrice, bars with onBar.
+ */
+export class Broker extends EventEmitter {
+  constructor(options?: BrokerOptions);
+  on(type: 'order', fn: (order: Order) => void): () => void;
+  on(type: 'fill', fn: (fill: Fill) => void): () => void;
+  on(type: 'trade', fn: (trade: BrokerTrade) => void): () => void;
+  on(type: string, fn: (payload: any) => void): () => void;
+  readonly options: Readonly<Required<BrokerOptions>>;
+  readonly capital: number;
+  readonly time: Time;
+  readonly last: number;
+  readonly position: BrokerPosition;
+  readonly cash: number;
+  readonly realized: number;
+  readonly unrealized: number;
+  readonly costs: number;
+  readonly equity: number;
+  readonly fills: Fill[];
+  /** Working orders, oldest first. */
+  readonly orders: Order[];
+  readonly orderCount: number;
+  readonly stop: number | null;
+  readonly target: number | null;
+  /** Closed round trips in the order they closed, then the open lots. */
+  readonly trades: BrokerTrade[];
+  /** Never throws: an order that cannot be accepted comes back 'rejected' with a reason. */
+  submit(order: OrderInput): Order;
+  cancel(order: Order | number): boolean;
+  cancelAll(): void;
+  /** Protective stop for the whole position (null removes it). Takes part from the next price on. */
+  setStop(price: number | null): void;
+  setTarget(price: number | null): void;
+  onPrice(time: Time, price: number, size?: number): void;
+  onBar(time: Time, open: number, high: number, low: number, close: number): void;
+  snapshot(): object;
+  restore(snapshot: object): void;
+  reset(): void;
+}
+
+export interface EquityCurve {
+  time: Float64Array;
+  value: Float64Array;
+  length: number;
+}
+
+/** What the trades and the equity curve add up to. NaN where a number is not defined. */
+export interface BacktestStats {
+  /** Closed trades only; openPnl is what the open ones stand at. */
+  netProfit: number;
+  netProfitPct: number;
+  grossProfit: number;
+  grossLoss: number;
+  profitFactor: number;
+  trades: number;
+  wins: number;
+  losses: number;
+  /** 0 to 1. */
+  winRate: number;
+  avgTrade: number;
+  avgTradePct: number;
+  avgWin: number;
+  avgLoss: number;
+  payoff: number;
+  expectancy: number;
+  largestWin: number;
+  largestLoss: number;
+  maxWinStreak: number;
+  maxLossStreak: number;
+  avgHoldMs: number;
+  /** Positive magnitudes. */
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+  maxDrawdownFrom: Time;
+  maxDrawdownTo: Time;
+  sharpe: number;
+  sortino: number;
+  cagr: number;
+  /** Share of the traded bars with a position, 0 to 1. */
+  exposure: number;
+  buyHoldPct: number;
+  costs: number;
+  open: number;
+  openPnl: number;
+}
+
+export function summarize(o: { trades?: BrokerTrade[]; equity?: { time?: ArrayLike<number>; value: ArrayLike<number>; length?: number } | null; capital?: number; data?: BarData | null; exposureBars?: number }): BacktestStats;
+/** Drawdown of every point of an equity curve, in percent of the highest equity before it (≤ 0). */
+export function drawdownSeries(equity: { value: ArrayLike<number>; length?: number }): Float64Array;
+
+export interface StrategyOrder {
+  /** Exactly this quantity. Without one: `cash`, `percent` of equity, or the run's size; an order against the position reverses it. */
+  qty?: number;
+  cash?: number;
+  percent?: number;
+  /** A limit or a stop order at this price, instead of a market order. */
+  limit?: number;
+  stop?: number;
+  tag?: string;
+  reduceOnly?: boolean;
+  attach?: OrderInput['attach'];
+}
+
+/** What a strategy sees and does. One object for the whole run. */
+export interface StrategyContext {
+  /** The completed bars. Bar `i` has just closed, and nothing after it exists. */
+  readonly data: BarData;
+  readonly i: number;
+  readonly time: Time;
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+  readonly volume: number;
+  readonly inputs: Record<string, any>;
+  /** For the strategy's own use. */
+  readonly state: Record<string, any>;
+  readonly zone: Zone;
+  readonly broker: Broker;
+  readonly position: BrokerPosition;
+  readonly equity: number;
+  readonly cash: number;
+  /** A registered indicator over the bars, kept up to date: one property per array (`value`, `upper`, …). */
+  indicator(id: string, inputs?: Record<string, any>): Record<string, Float64Array> & { readonly indicator: Indicator };
+  buy(order?: StrategyOrder): Order;
+  sell(order?: StrategyOrder): Order;
+  /** Close the whole position at the next price (null when flat). */
+  exit(order?: { tag?: string }): Order | null;
+  cancelAll(): void;
+  setStop(price: number | null): void;
+  setTarget(price: number | null): void;
+}
+
+export interface StrategyInput {
+  type: 'int' | 'float' | 'bool' | 'select';
+  label?: string;
+  default?: any;
+  min?: number;
+  max?: number;
+  step?: number;
+  /** For 'select': [value, label] pairs. */
+  options?: [string, string][];
+}
+
+export interface StrategyDefinition {
+  id?: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  inputs?: Record<string, StrategyInput>;
+  /** Once, before the first traded bar (the bars that warm up are already in ctx.data). */
+  init?(ctx: StrategyContext): void;
+  /** After every bar that closes in the tested span. Orders given here fill on the prices after that bar. */
+  onBar(ctx: StrategyContext): void;
+  [key: string]: any;
+}
+
+export interface BacktestOptions extends BrokerOptions {
+  /** The finest data there is, oldest first, not overlapping (as Replay takes). */
+  sources: BarData[] | BarData;
+  /** The bars the strategy sees: an entry of TIMEFRAMES or its id. null: every source row is a bar. */
+  timeframe?: Timeframe | string | null;
+  utcOffset?: Zone;
+  /** An id in `strategies`, or a definition. */
+  strategy: string | StrategyDefinition;
+  inputs?: Record<string, any>;
+  /** Trade only the bars that close in [from, to]; earlier bars warm the indicators up. */
+  from?: Time;
+  to?: Time;
+  /** What buy() and sell() trade without a quantity (default 100 % of equity). */
+  size?: { type: 'percent' | 'cash' | 'units'; value: number };
+  /** Sized quantities are rounded down to a multiple of this (0: fractional). */
+  lot?: number;
+  zone?: Zone;
+}
+
+export interface BacktestResult {
+  strategy: { id: string | null; name: string; inputs: Record<string, any> };
+  timeframe: string | null;
+  from: Time;
+  to: Time;
+  bars: number;
+  trades: BrokerTrade[];
+  fills: Fill[];
+  /** Number of orders submitted. */
+  orders: number;
+  /** The starting point, then one point per traded bar, at the time of its last row. */
+  equity: EquityCurve;
+  stats: BacktestStats;
+  final: { equity: number; cash: number; position: BrokerPosition };
+  options: Record<string, any>;
+}
+
+/** The engine, for stepping it yourself: `while (bt.step()) { … }`, then `bt.result()`. */
+export class Backtest {
+  constructor(options: BacktestOptions);
+  readonly replay: Replay;
+  readonly broker: Broker;
+  readonly ctx: StrategyContext;
+  readonly done: boolean;
+  /** Bars traded so far. */
+  readonly bars: number;
+  step(): boolean;
+  run(): this;
+  result(): BacktestResult;
+}
+
+/**
+ * Run a strategy over the past. It sees each bar only once it is complete, and its orders fill on the rows after
+ * that bar, on the finest data given: it cannot look ahead.
+ */
+export function runBacktest(options: BacktestOptions): BacktestResult;
+/** Feed the source rows [p0, p1) of a replay to a broker (ticks as prices, bars as bars). */
+export function feedRows(replay: Replay, broker: Broker, p0: number, p1: number): void;
+
+export type RuleDistance = string | number | { percent: number } | { atr: number; length?: number } | { formula: string } | null;
+
+export interface Rules {
+  /** Conditions written as formulas: when to go long, leave the long, go short, leave the short. */
+  long?: string;
+  exit?: string;
+  short?: string;
+  cover?: string;
+  /** Protective stop and target, as a distance from the entry's fill price. */
+  stop?: RuleDistance;
+  target?: RuleDistance;
+  name?: string;
+}
+
+export const RULE_SIDES: readonly ['long', 'exit', 'short', 'cover'];
+/** A strategy from rules written as formulas. Throws a RuleError. */
+export function ruleStrategy(rules: Rules): StrategyDefinition;
+export function normalizeDistance(value: RuleDistance | undefined): { percent: number } | { formula: string } | null;
+
+export class RuleError extends Error {
+  /** Which rule: 'long', 'exit', 'short', 'cover', 'stop' or 'target'. */
+  rule: string;
+  template: string;
+  params: Record<string, any>;
+  pos?: number;
+  end?: number;
+  line?: number;
+  col?: number;
+}
+
+/**
+ * Trading by hand on a replay: a Broker that sees exactly the rows the replay has let happen. Orders fill on
+ * the first row after they were given, and stepping the replay back takes back what was done after that moment.
+ */
+export class Practice {
+  constructor(replay: Replay, options?: BrokerOptions);
+  readonly broker: Broker;
+  readonly replay: Replay;
+  readonly actions: { time: Time; pos: number; kind: 'order' | 'stop' | 'target' | 'cancel'; value: any }[];
+  /** Call after every move of the replay. Returns whether the account was rebuilt (the replay moved back). */
+  sync(): boolean;
+  /** Carry on with another replay of the same market (the timeframe changed). */
+  attach(replay: Replay): void;
+  submit(order: OrderInput): void;
+  buy(qty: number): void;
+  sell(qty: number): void;
+  close(): boolean;
+  setStop(price: number | null): void;
+  setTarget(price: number | null): void;
+  cancelAll(): void;
+  report(): { trades: BrokerTrade[]; equity: EquityCurve; stats: BacktestStats };
 }
 
 /* ───────────── Figures ───────────── */

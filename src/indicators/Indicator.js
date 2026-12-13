@@ -6,6 +6,14 @@ import { drawColumns, drawDots, fillBand, fillCloud, strokeLine } from '../core/
 import { resolveColor, withAlpha } from '../core/theme.js';
 
 let uid = 0;
+
+/** Decimals that show about four significant digits of a value of unknown size (a formula's result). */
+function autoPrecision(v) {
+  const a = Math.abs(v);
+  if (!(a > 0) || a >= 1000) return a >= 1000 ? 0 : 2;
+  if (a >= 1) return 2;
+  return Math.min(8, 3 - Math.floor(Math.log10(a)));
+}
 const COLUMNS = new Set(['open', 'high', 'low', 'close', 'volume']);
 const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
 
@@ -17,7 +25,7 @@ const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
  * {
  *   id, name, title, category,
  *   overlay: true,                 // overlay on the main pane (false gives it its own pane)
- *   precision: 2 | 'inherit' | 'volume',
+ *   precision: 2 | 'inherit' | 'volume' | 'auto',   // 'auto': as many decimals as the value's size calls for
  *   scale: { id, top, bottom },    // overlay, but with an independent price scale (e.g. volume)
  *   behind: true,                  // draw behind the main series
  *   inputs:  { length: { type: 'int', label, default, min, max }, ... },
@@ -25,6 +33,8 @@ const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
  *   buffers: ['tmp'],              // scratch arrays that are not plotted
  *   plots: [
  *     { key, type: 'line', color, width, dash, offset, label },   // color, width, dash and axisLabel can be overridden per instance in `styles`
+ *       // `external: true` (any plot with a key): no array is allocated for it; `calc` puts its own into `out[key]`
+ *       // `format(value)`: the plot's own text in the legend, instead of the indicator's number format
  *     { key, type: 'histogram', colors, colorOf(i, ctx), base, column },
  *     { key, type: 'dots', color },
  *     { type: 'band',  a, b, color, opacity },                 // fill between two lines
@@ -41,6 +51,10 @@ const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
  *   caption(inputs) { return 'text' },                          // the instance's name in the legend, instead of name + numbers
  *   hidden: true,                  // not offered in the list of indicators (the host adds it itself)
  *   transient: true,               // not part of chart.serialize()
+ *   editOnAdd: true,               // a host UI opens the settings right after adding it (it is nothing until configured)
+ *   specialize(inputs) { return def },   // a definition whose plots depend on its inputs (a formula): the chart asks for the
+ *                                  // definition to use, when the indicator is added and again when its inputs change;
+ *                                  // it may throw to refuse the inputs (the indicator then stays as it was)
  *   guides: [70, 30],              // horizontal guide lines
  *   zone: [30, 70],                // faint fill between guides
  *   calc({ data, n, from, inputs, out, src, zone, utcOffset, interval }) { ... }
@@ -57,24 +71,18 @@ const VALUE_PLOTS = new Set(['line', 'histogram', 'dots']);
  */
 export class Indicator {
   constructor(def, inputs = {}, styles = {}) {
-    this.def = def;
     this.kind = 'indicator';
     this.id = `i${++uid}`;
     this.inputs = {};
     for (const [key, spec] of Object.entries(def.inputs ?? {})) this.inputs[key] = inputs[key] ?? spec.default;
     this.styles = JSON.parse(JSON.stringify(styles ?? {}));
     this.visible = true;
-    this.scaleId = def.scale?.id ?? 'right';
     this.out = {};
     this.data = null;
     this.chart = null;
     this.pane = null;
     /** Per-instance storage for custom plots. */
     this.state = {};
-    // Plots that hold values (including custom plots with a key) get an array and an LOD index.
-    const valued = def.plots.filter((p) => VALUE_PLOTS.has(p.type) || (p.type === 'custom' && p.key));
-    this.#keys = [...valued.filter((p) => !p.column).map((p) => p.key), ...(def.buffers ?? [])];
-    for (const p of valued) this.#index.set(p.key, new MinMaxIndex());
     this.#ctx = {
       data: null,
       n: 0,
@@ -86,10 +94,36 @@ export class Indicator {
       zone: 0,
       interval: 60_000,
     };
+    this.#define(def);
+  }
+
+  /** Everything that follows from the definition: which arrays there are and which of them are indexed. */
+  #define(def) {
+    this.def = def;
+    this.scaleId = def.scale?.id ?? 'right';
+    // Plots that hold values (including custom plots with a key) get an array and an LOD index.
+    const valued = def.plots.filter((p) => VALUE_PLOTS.has(p.type) || (p.type === 'custom' && p.key));
+    this.#keys = [...valued.filter((p) => !p.column && !p.external).map((p) => p.key), ...(def.buffers ?? [])];
+    this.#index = new Map();
+    for (const p of valued) this.#index.set(p.key, new MinMaxIndex());
+    this.#cap = 0;
+    for (const key of Object.keys(this.out)) delete this.out[key];
+  }
+
+  /**
+   * Swap the definition for another of the same id (see `specialize`): the results are dropped and worked out
+   * again, while the instance, its inputs and its styles stay. The chart calls this; it also moves the indicator
+   * to the pane the new definition asks for.
+   */
+  redefine(def, inputs = null) {
+    this.#define(def);
+    this.state = {};
+    if (inputs) Object.assign(this.inputs, inputs);
+    if (this.data) this.update(0);
   }
 
   #keys;
-  #index = new Map();
+  #index;
   #cap = 0;
   #sources = new Map();
   #ctx;
@@ -318,6 +352,7 @@ export class Indicator {
     const p = this.def.precision;
     if (p === 'volume') return formatCompact(v);
     if (p === 'inherit') return this.chart ? this.chart.main.format(v) : formatPrice(v, 2);
+    if (p === 'auto') return formatPrice(v, autoPrecision(v));
     return formatPrice(v, p ?? 2);
   }
 
@@ -338,7 +373,8 @@ export class Indicator {
       } else {
         color = this.#color(plot, theme);
       }
-      items.push({ k: plot.label ? t(plot.label) : undefined, v: val === val ? this.format(val) : '—', color });
+      const text = plot.format ? plot.format(val) : val === val ? this.format(val) : '—';
+      items.push({ k: plot.label ? t(plot.label) : undefined, v: text, color });
     }
     return items;
   }

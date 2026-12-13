@@ -50,6 +50,7 @@ export const ICON = {
   area: 'M3 17l5-6 4 3 4-7 5 4v8H3zM3 17l5-6 4 3 4-7 5 4',
   copy: 'M9 9h10v11H9zM5 15V4h10',
   trades: 'M7.5 4.5l4 6.5h-8zM16.5 19.5l-4-6.5h8zM3 14h7M14 10h7',
+  flask: 'M9 3h6M10 3v6l-5.5 9.5a1.5 1.5 0 0 0 1.3 2.5h12.4a1.5 1.5 0 0 0 1.3-2.5L14 9V3M7.5 15h9',
 };
 
 export function toast(mount, text) {

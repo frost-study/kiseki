@@ -171,6 +171,69 @@ button { font: inherit; color: inherit; }
 .replay .btn:hover { background: var(--kc-bg); }
 .replay .btn.on:hover { background: var(--kc-text); }
 
+/* Trading practice: a second row under the replay bar. Buy and sell carry the candle colors as an underline. */
+.replay.practice { gap: 4px; }
+.replay.practice > .label { margin-right: 8px; }
+.replay.practice label { font-size: 12px; color: var(--kc-muted); }
+.replay .qty {
+  width: 76px; height: 24px; padding: 0 6px;
+  background: var(--kc-bg); color: var(--kc-text);
+  border: 1px solid var(--kc-border); border-radius: 2px;
+  font: 12px var(--kc-mono);
+}
+.replay .qty:focus-visible { outline: 1px solid var(--kc-text); outline-offset: 1px; }
+.replay .btn.buy, .replay .btn.sell { min-width: 52px; font-weight: 600; }
+.replay .btn.buy { box-shadow: inset 0 -2px 0 var(--kc-up); }
+.replay .btn.sell { box-shadow: inset 0 -2px 0 var(--kc-down); }
+.replay .position, .replay .pnl { font: 12px/1 var(--kc-mono); padding: 0 4px; }
+.replay .note { font-size: 11.5px; color: var(--kc-muted); padding-left: 6px; }
+.replay .up, .tester .up { color: var(--kc-up); }
+.replay .down, .tester .down { color: var(--kc-down); }
+
+/* ───── Strategy tester: the panel under the chart ───── */
+.kw-workspace > .tester { flex: none; height: 236px; }
+.tester { display: flex; flex-direction: column; border-top: 1px solid var(--kc-border); min-height: 0; }
+.tester[hidden] { display: none; }
+.tester-bar {
+  flex: none; display: flex; align-items: center; gap: 2px;
+  height: 36px; padding: 0 12px 0 14px;
+  border-bottom: 1px solid var(--kc-border);
+  white-space: nowrap; overflow-x: auto; scrollbar-width: none;
+}
+.tester-bar::-webkit-scrollbar { display: none; }
+.tester-bar > .label { margin-right: 10px; }
+.tester-bar > .name { font-size: 12.5px; font-weight: 500; }
+.tester-bar .btn.primary { height: 24px; margin-left: 6px; }
+.tester-bar .status { font: 11px/1 var(--kc-mono); color: var(--kc-faint); padding-left: 12px; }
+.tester-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.tester-body > .kw-empty { padding: 0 24px; text-align: center; line-height: 1.6; }
+.tiles { flex: none; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); margin: 0; border-bottom: 1px solid var(--kc-border); }
+.tiles div { padding: 7px 14px 6px; min-width: 0; }
+.tiles div + div { border-left: 1px solid var(--kc-border); }
+.tiles dt { color: var(--kc-faint); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tiles dd { margin: 0; font: 500 15px/1.4 var(--kc-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tiles small { display: block; min-height: 15px; color: var(--kc-muted); font: 11px/1.35 var(--kc-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tester-body .scroll { flex: 1; min-height: 0; overflow: auto; }
+.trades { width: 100%; border-collapse: collapse; font: 12px/1.4 var(--kc-mono); white-space: nowrap; }
+.trades th {
+  position: sticky; top: 0; z-index: 1;
+  padding: 5px 10px 4px; background: var(--kc-bg);
+  color: var(--kc-faint); font: 11px/1.4 var(--kc-font); font-weight: 400; text-align: right;
+  box-shadow: inset 0 -1px 0 var(--kc-border);
+}
+.trades td { padding: 3px 10px; text-align: right; border-bottom: 1px solid color-mix(in srgb, var(--kc-border) 55%, transparent); }
+.trades th:nth-child(-n + 3), .trades td:nth-child(-n + 3),
+.trades th:nth-child(5), .trades td:nth-child(5),
+.trades th:last-child, .trades td:last-child { text-align: left; }
+.trades td:first-child { color: var(--kc-faint); }
+.trades td:last-child { font-family: var(--kc-font); color: var(--kc-muted); }
+.trades tbody tr { cursor: pointer; }
+.trades tbody tr:hover { background: var(--kc-surface); }
+.trades tbody tr:focus-visible { outline: 1px solid var(--kc-text); outline-offset: -1px; }
+.trades tr.open td { color: var(--kc-muted); }
+.tester .more { padding: 6px 12px; font-size: 11.5px; }
+.form label.rule { margin-top: 4px; font-size: 12px; color: var(--kc-muted); }
+
 /* Small bar shown for the selected drawing. */
 .floatbar {
   position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
@@ -278,6 +341,32 @@ button { font: inherit; color: inherit; }
 }
 .field select { font-family: var(--kc-font); }
 .field input[type='color'] { padding: 2px; cursor: pointer; }
+.form:empty { display: none; }
+
+/* A formula: the text, what is wrong with it, and the list of what can be written. */
+.formula-field { display: grid; gap: 6px; min-width: 0; }
+.formula {
+  width: 100%; min-height: 58px; padding: 7px 9px; resize: vertical;
+  background: var(--kc-bg); color: var(--kc-text);
+  border: 1px solid var(--kc-border); border-radius: 2px;
+  font: 12.5px/1.5 var(--kc-mono); tab-size: 2; white-space: pre;
+}
+.formula:focus-visible { outline: 1px solid var(--kc-text); outline-offset: 1px; }
+.formula.bad { border-color: var(--kc-accent); }
+.formula-error { color: var(--kc-accent); font-size: 12px; line-height: 1.4; }
+.formula-error[hidden] { display: none; }
+.formula-help { font-size: 12px; color: var(--kc-muted); }
+.formula-help summary { cursor: pointer; width: max-content; }
+.formula-help h6 { margin: 8px 0 3px; }
+.formula-help p { margin: 8px 0 0; font-size: 11.5px; line-height: 1.5; }
+.chips { display: flex; flex-wrap: wrap; gap: 3px; }
+.chip {
+  height: 21px; padding: 0 6px;
+  border: 1px solid var(--kc-border); border-radius: 2px; background: none;
+  font: 11.5px/1 var(--kc-mono); color: var(--kc-text); cursor: pointer;
+}
+.chip:hover { border-color: var(--kc-text); }
+.chip:focus-visible { outline: 1px solid var(--kc-text); outline-offset: 1px; }
 .dialog footer { display: flex; justify-content: flex-end; gap: 6px; padding: 9px 10px; border-top: 1px solid var(--kc-border); }
 
 .guide { display: grid; grid-template-columns: auto 1fr; gap: 9px 14px; padding: 8px 10px; align-items: center; }
@@ -307,6 +396,10 @@ button { font: inherit; color: inherit; }
   .quote { margin-left: 2px; gap: 7px; }
   .quote .last { font-size: 17px; }
   .strip, .dock { padding: 0 6px; }
+  .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .tiles div:nth-child(n + 5) { display: none; }
+  .tiles small { display: none; }
+  .kw-workspace > .tester { height: 200px; }
 }
 
 /* ───── Shared by card widgets ───── */

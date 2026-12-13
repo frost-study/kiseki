@@ -38,3 +38,4 @@ export const indicators = new Registry('indicator');
 export const drawingTools = new Registry('drawing tool');
 export const figureTypes = new Registry('figure type');
 export const markTypes = new Registry('mark type');
+export const strategies = new Registry('strategy');

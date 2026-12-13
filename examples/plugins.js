@@ -1,8 +1,8 @@
 /**
- * Plugin examples: one of each extension point (indicator / series type / drawing tool).
+ * Plugin examples: one of each extension point (indicator / series type / drawing tool / strategy).
  * Nothing in the core is modified; passing a definition to a registry is enough for it to appear in the UI menus too.
  */
-import { Series, addMessages, distToSegment, drawingTools, indicators, math, plots, seriesTypes, withAlpha } from '../src/index.js';
+import { Series, addMessages, distToSegment, drawingTools, indicators, math, plots, seriesTypes, strategies, withAlpha } from '../src/index.js';
 
 /* Japanese translations for the plugin strings. Definitions are written in English; only translations are added here. */
 addMessages('ja', {
@@ -15,6 +15,10 @@ addMessages('ja', {
   'Down': '下降',
   'HLC area (plugin example)': 'HLC エリア(プラグイン例)',
   'Arrow (plugin example)': '矢印(プラグイン例)',
+  'Supertrend (plugin example)': 'スーパートレンド(プラグイン例)',
+  'Follows the Supertrend line: long while the price is above it, flat (or short) while it is below': 'スーパートレンドに従う: 価格が線の上にある間は買い、下にある間は何もしない(または売り)',
+  'Trend up': '上昇に転換',
+  'Trend down': '下降に転換',
 });
 
 /* ── 1. Indicator: Donchian Channel ──
@@ -132,4 +136,34 @@ drawingTools.register({
     ctx.fill();
   },
   hit: (p, x, y) => distToSegment(x, y, p[0].x, p[0].y, p[1].x, p[1].y) < 6,
+});
+
+/* ── 5. Strategy: follow the Supertrend ──
+   A strategy for the strategy tester. It reads the indicator registered above through ctx.indicator(), and is
+   shown a bar only once that bar has closed: what it orders here fills on the prices that come after. */
+strategies.register({
+  id: 'supertrend-follow',
+  name: 'Supertrend (plugin example)',
+  title: 'Supertrend (plugin example)',
+  description: 'Follows the Supertrend line: long while the price is above it, flat (or short) while it is below',
+  inputs: {
+    length: { type: 'int', label: 'ATR length', default: 10, min: 1, max: 200 },
+    mult: { type: 'float', label: 'Multiplier', default: 3, min: 0.1, max: 20, step: 0.1 },
+    shorts: { type: 'bool', label: 'Also sell short', default: false },
+  },
+  init(ctx) {
+    ctx.state.st = ctx.indicator('supertrend', { length: ctx.inputs.length, mult: ctx.inputs.mult });
+  },
+  onBar(ctx) {
+    // `dir` is one of the indicator's own buffers: 1 while the trend is up, -1 while it is down, NaN while warming up.
+    const { dir } = ctx.state.st;
+    const i = ctx.i;
+    if (i < 1 || !(dir[i] === dir[i]) || !(dir[i - 1] === dir[i - 1]) || dir[i] === dir[i - 1]) return;
+    const qty = ctx.position.qty;
+    if (dir[i] > 0) {
+      if (qty <= 0) ctx.buy({ tag: 'Trend up' });
+    } else if (ctx.inputs.shorts) {
+      if (qty >= 0) ctx.sell({ tag: 'Trend down' });
+    } else if (qty > 0) ctx.exit({ tag: 'Trend down' });
+  },
 });

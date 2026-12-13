@@ -13,14 +13,20 @@ import { createActions, checkInput, isoTime, parseTime } from '../src/assistant/
 import { sseParser } from '../src/assistant/client.js';
 import { describeTool, renderMarkdown } from '../src/assistant/panel.js';
 import { READ_ONLY, TOOLS, TOOL_NAMES, toolName } from '../src/assistant/schema.js';
+import '../src/backtest/builtins.js';
+import { runBacktest } from '../src/backtest/Backtest.js';
+import { Practice } from '../src/backtest/Practice.js';
+import { ruleStrategy } from '../src/backtest/rules.js';
 import { BarData } from '../src/core/BarData.js';
-import { indicators } from '../src/core/Registry.js';
+import { indicators, strategies } from '../src/core/Registry.js';
 import { timeZone } from '../src/core/timezone.js';
 import { DemoFeed } from '../src/data/feed.js';
 import { DrawingManager } from '../src/drawings/DrawingManager.js';
 import { OrderBook } from '../src/orderflow/OrderBook.js';
 import { TradeTape } from '../src/orderflow/TradeTape.js';
 import { Indicator } from '../src/indicators/Indicator.js';
+import { Replay } from '../src/replay/Replay.js';
+import { rulesFrom } from '../src/widgets/tester.js';
 import { createClaudeBridge, lineReader, normalizeResult, parseEnvFile } from '../tools/claude-bridge.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -342,6 +348,196 @@ test('assistant actions: order flow per bar, as a footprint, and the book, never
 });
 
 /* ───────────── Panel helpers ───────────── */
+
+/* ───── Testing a strategy and trading practice, with the engine behind a tester and a session without a DOM ───── */
+
+/** What the widget's tester does, without its panel: the settings, and a run of the real engine over the feed. */
+function fakeTester(widget) {
+  const none = { kind: 'none', value: 2, formula: '' };
+  const config = { strategy: 'ma-cross', rules: { long: '', exit: '', short: '', cover: '', stop: { ...none }, target: { ...none } }, inputs: {}, range: 'visible', capital: 100_000, sizeType: 'percent', sizeValue: 100, commission: 0, slippage: 0, shorts: true };
+  const seen = { overrides: [], renders: 0, closed: 0 };
+  let result = null;
+  widget.tester = {
+    config,
+    get result() {
+      return result;
+    },
+    test(override = null) {
+      seen.overrides.push(override);
+      const def = config.strategy === 'rules' ? null : strategies.get(config.strategy);
+      const run = runBacktest({
+        sources: widget.feed.replaySources(widget.state.symbol, widget.state.tf),
+        timeframe: widget.state.tf,
+        strategy: def ?? ruleStrategy(rulesFrom(config.rules)),
+        inputs: def ? { ...config.inputs[def.id] } : {},
+        capital: config.capital,
+        size: { type: config.sizeType, value: config.sizeValue },
+        commission: config.commission / 100,
+        allowShort: config.shorts,
+        ...override,
+      });
+      result = { ...run, title: def?.name ?? 'Rules' };
+      return run;
+    },
+    close() {
+      seen.closed++;
+      result = null;
+    },
+    render() {
+      seen.renders++;
+    },
+  };
+  return seen;
+}
+
+test('assistant actions: a backtest of rules sets the tester, and returns the statistics and the trades', async () => {
+  const { actions, widget } = fakeWidget();
+  assert.match(textOf(await actions.run('backtest', { rules: { long: 'close > 1' } })), /no strategy tester/);
+  const seen = fakeTester(widget);
+  const rules = { long: 'crossover(close, highest(high, 20)[1])', exit: 'crossunder(close, lowest(low, 10)[1])', stop: { atr: 2 }, target: { percent: 5 } };
+  const result = await actions.run('backtest', { rules, capital: 50_000, commission: 0.05, shorts: false, trades: 3 });
+  assert.ok(!result.isError, textOf(result));
+  const lines = textOf(result).split('\n');
+  const head = JSON.parse(lines[0]);
+  assert.equal(head.strategy, 'rules');
+  assert.deepEqual(head.rules, rules);
+  assert.equal(head.symbol, 'FABLE');
+  assert.equal(head.capital, 50_000);
+  assert.ok(head.bars > 100 && head.stats.trades > 3, 'the rules traded');
+  assert.match(head.from, /^\d{4}-\d\d-\d\dT\d\d:\d\d/);
+  assert.equal(head.stats.trades, widget.tester.result.stats.trades);
+  for (const [key, value] of Object.entries(head.stats)) assert.ok(value === null || typeof value === 'number' || typeof value === 'string', `${key} is plain`);
+  // The latest three trades, numbered as in the whole list, and how each was left.
+  assert.match(lines[1], /the latest 3 of \d+ trades/);
+  assert.equal(lines[2], 'n,side,entry_time,entry_price,exit_time,exit_price,qty,pnl,pnl_pct,left_by');
+  assert.equal(lines.length, 6);
+  assert.equal(Number(lines[5].split(',')[0]), head.stats.trades + head.stats.open);
+  // The panel is left set to what was run.
+  const config = widget.tester.config;
+  assert.equal(config.strategy, 'rules');
+  assert.equal(config.rules.long, rules.long);
+  assert.deepEqual(config.rules.stop, { kind: 'atr', value: 2, formula: '' });
+  assert.deepEqual(config.rules.target, { kind: 'percent', value: 5, formula: '' });
+  assert.equal(config.range, 'all');
+  assert.equal(config.shorts, false);
+  assert.equal(seen.overrides[0], null);
+  // The snapshot mentions the test that is on the chart.
+  assert.equal(JSON.parse(textOf(await actions.run('get_chart_state', {}))).backtest.trades, head.stats.trades);
+
+  // An ATR of another length is written as a formula, and a time range is passed on as times.
+  const from = '2026-11-20T09:00';
+  const ranged = await actions.run('backtest', { rules: { long: 'close > open', exit: 'close < open', stop: { atr: 3, length: 20 } }, from, trades: 0 });
+  assert.ok(!ranged.isError, textOf(ranged));
+  assert.equal(config.rules.stop.kind, 'formula');
+  assert.equal(config.rules.stop.formula, '3 * atr(20)');
+  assert.equal(seen.overrides[1].from, Date.UTC(2026, 10, 20, 0, 0));
+  assert.equal(textOf(ranged).split('\n').length, 1, 'no trades were asked for');
+
+  await actions.run('backtest', { action: 'close' });
+  assert.equal(seen.closed, 1);
+});
+
+test('assistant actions: a backtest that cannot run says why and leaves the tester as it was', async () => {
+  const { actions, widget } = fakeWidget();
+  const seen = fakeTester(widget);
+  const before = JSON.stringify(widget.tester.config);
+  const fails = async (input, pattern) => {
+    const result = await actions.run('backtest', input);
+    assert.ok(result.isError, `${JSON.stringify(input)} is refused`);
+    assert.match(textOf(result), pattern);
+    assert.equal(JSON.stringify(widget.tester.config), before, 'the settings are untouched');
+  };
+  await fails({}, /either `rules` or a `strategy`/);
+  await fails({ rules: { long: 'close > 1' }, strategy: 'ma-cross' }, /either `rules` or a `strategy`/);
+  await fails({ strategy: 'nope' }, /no strategy nope; there are ma-cross/);
+  await fails({ strategy: 'ma-cross', inputs: { speed: 3 } }, /ma-cross has no input speed; it takes average, fast, slow, shorts/);
+  // A rule that does not compile: which rule, and where, without the engine's own prefix.
+  await fails({ rules: { long: 'smaa(close, 20) > close' } }, /^rules\.long: Unknown function .smaa.*\(line 1, column 1\)$/);
+  await fails({ strategy: 'ma-cross', inputs: { fast: 'abc' } }, /ma-cross\.fast must be a number/);
+  await fails({ strategy: 'ma-cross', inputs: { fast: 2.5 } }, /ma-cross\.fast must be a whole number/);
+  await fails({ strategy: 'ma-cross', inputs: { fast: 0 } }, /ma-cross\.fast must be from 1 to/);
+  await fails({ strategy: 'ma-cross', inputs: { average: 'hull' } }, /ma-cross\.average must be one of/);
+  await fails({ strategy: 'ma-cross', inputs: { shorts: 'yes' } }, /ma-cross\.shorts must be true or false/);
+  await fails({ rules: { long: 'close > open', exit: 'close' } }, /^rules\.exit: /);
+  await fails({ rules: { long: 'close > open', stop: { ticks: 4 } } }, /a stop or target is/);
+  assert.ok(seen.renders >= 3, 'the panel is drawn again with the settings put back');
+
+  // A registered strategy with inputs of its own.
+  const result = await actions.run('backtest', { strategy: 'ma-cross', inputs: { fast: 5, slow: 30 }, trades: 0 });
+  assert.ok(!result.isError, textOf(result));
+  const head = JSON.parse(textOf(result));
+  assert.equal(head.strategy, 'ma-cross');
+  assert.deepEqual(widget.tester.config.inputs['ma-cross'], { fast: 5, slow: 30 });
+});
+
+test('assistant actions: practice trades on the replay, fills only on later prices, and says what the account holds', async () => {
+  const { actions, widget } = fakeWidget();
+  assert.match(textOf(await actions.run('practice', { action: 'buy', qty: 1 })), /no replay is on/);
+
+  const replay = new Replay({ sources: widget.feed.replaySources('FABLE', '1h'), timeframe: '1h' });
+  replay.seekTo(Math.floor(replay.length / 2));
+  let session = null;
+  widget.replay = () => replay;
+  widget.setPractice = (on) => {
+    session = on ? new Practice(replay, { capital: 100_000 }) : null;
+    if (session) session.sync();
+  };
+  widget.practice = {
+    get active() {
+      return !!session;
+    },
+    get broker() {
+      return session.broker;
+    },
+    buy: (qty) => session.buy(qty),
+    sell: (qty) => session.sell(qty),
+    close: () => session.close(),
+    setStop: (price) => session.setStop(price),
+    setTarget: (price) => session.setTarget(price),
+  };
+  const step = () => {
+    replay.stepBar();
+    session.sync();
+  };
+
+  // Asking how things stand, or for a level, does not start a session; an order does, unless it is for nothing.
+  assert.equal(JSON.parse(textOf(await actions.run('practice', { action: 'status' }))).practice, 'off');
+  assert.match(textOf(await actions.run('practice', { action: 'stop', price: 1 })), /no practice session is on/);
+  assert.ok(!widget.practice.active);
+  const nothing = await actions.run('practice', { action: 'buy', qty: 0 });
+  assert.ok(nothing.isError);
+  assert.match(textOf(nothing), /above zero/);
+
+  const ordered = JSON.parse(textOf(await actions.run('practice', { action: 'buy', qty: 3 })));
+  assert.ok(widget.practice.active, 'an order switches practice on');
+  assert.equal(ordered.position, 'flat', 'nothing fills on a price already seen');
+  assert.equal(ordered.waitingOrders, 1);
+  assert.match(ordered.note, /fills on the next price/);
+  step();
+  const state = JSON.parse(textOf(await actions.run('practice', { action: 'status' })));
+  assert.equal(state.position.side, 'long');
+  assert.equal(state.position.qty, 3);
+  assert.equal(state.fills, 1);
+  assert.equal(state.at.slice(0, 13), JSON.parse(textOf(await actions.run('get_chart_state', {}))).replay.at.slice(0, 13));
+
+  const level = Math.floor(state.position.avgPrice * 0.5);
+  const guarded = JSON.parse(textOf(await actions.run('practice', { action: 'stop', price: level })));
+  assert.equal(guarded.stop, level);
+  assert.equal(JSON.parse(textOf(await actions.run('get_chart_state', {}))).practice.stop, level);
+  const lifted = JSON.parse(textOf(await actions.run('practice', { action: 'stop' })));
+  assert.ok(!('stop' in lifted), 'a stop without a price is taken away');
+
+  await actions.run('practice', { action: 'close' });
+  step();
+  const flat = JSON.parse(textOf(await actions.run('practice', { action: 'status' })));
+  assert.equal(flat.position, 'flat');
+  assert.equal(flat.fills, 2);
+  assert.ok(Math.abs(flat.profit - (flat.equity - 100_000)) < 0.011);
+
+  assert.match(textOf(await actions.run('practice', { action: 'end' })), /practice ended/);
+  assert.ok(!widget.practice.active);
+  assert.ok(!('practice' in JSON.parse(textOf(await actions.run('get_chart_state', {})))));
+});
 
 test('assistant panel: Markdown is escaped before it is formatted', () => {
   const html = renderMarkdown('**High** at `41,000` <script>alert(1)</script>\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |');

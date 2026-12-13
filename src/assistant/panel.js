@@ -49,8 +49,8 @@ const WORDS = {
     send: '送信',
     stop: '止める',
     emptyTitle: 'チャートを Claude に任せる',
-    emptyText: '銘柄や時間足の切り替え、インジケーター、線を引く、分析、リプレイまで、言葉で頼めます。',
-    chips: ['このチャートをざっと分析して', '直近の目立つ高値と安値に水平線を引いて', '4時間足にして、ボリンジャーバンドと MACD を出して', '1週間前からリプレイして、再生して'],
+    emptyText: '銘柄や時間足の切り替え、インジケーター、線を引く、分析、リプレイ、売買ルールの検証まで、言葉で頼めます。',
+    chips: ['このチャートをざっと分析して', '直近の目立つ高値と安値に水平線を引いて', '直近20本の高値を抜けたら買い、10本の安値を割ったら手仕舞い、を検証して', '1週間前からリプレイして、再生して'],
     stopped: '止めました',
     restarted: '設定を変えたので、新しい会話を始めました',
     cleared: '新しい会話',
@@ -79,8 +79,8 @@ const WORDS = {
     send: 'Send',
     stop: 'Stop',
     emptyTitle: 'Let Claude work the chart',
-    emptyText: 'Switch symbols and timeframes, add indicators, draw lines, analyse, replay: just ask.',
-    chips: ['Give me a quick read of this chart', 'Draw horizontal lines at the recent swing high and low', 'Switch to 4h and add Bollinger Bands and MACD', 'Replay from a week ago and play it'],
+    emptyText: 'Switch symbols and timeframes, add indicators, draw lines, analyse, replay, test a trading rule: just ask.',
+    chips: ['Give me a quick read of this chart', 'Draw horizontal lines at the recent swing high and low', 'Test buying a break of the 20-bar high and exiting below the 10-bar low', 'Replay from a week ago and play it'],
     stopped: 'Stopped',
     restarted: 'Settings changed, so a new conversation has started',
     cleared: 'New conversation',
@@ -144,6 +144,16 @@ export function describeTool(name, input = {}, lang = 'ja') {
     case 'replay': {
       const action = { start: ja ? '開始' : 'start', play: ja ? '再生' : 'play', pause: ja ? '一時停止' : 'pause', step: ja ? '進める' : 'step', back: ja ? '戻す' : 'back', seek: ja ? '移動' : 'seek', stop: ja ? '終了' : 'stop' }[input.action] ?? input.action;
       return ja ? `リプレイ: ${action}${input.bars > 1 ? ` ${input.bars} 本` : ''}` : `Replay: ${action}${input.bars > 1 ? ` ${input.bars} bars` : ''}`;
+    }
+    case 'backtest': {
+      if (input.action === 'close') return ja ? 'バックテストを閉じる' : 'Closing the backtest';
+      const what = input.rules ? (ja ? 'ルール' : 'rules') : (input.strategy ?? '');
+      return ja ? `バックテスト${what ? `（${what}）` : ''}` : `Backtesting${what ? ` (${what})` : ''}`;
+    }
+    case 'practice': {
+      const action = { buy: ja ? '買い' : 'buy', sell: ja ? '売り' : 'sell', close: ja ? '決済' : 'close', stop: ja ? '損切りを置く' : 'stop', target: ja ? '利確を置く' : 'target', status: ja ? '口座を確認' : 'status', end: ja ? '終了' : 'end' }[input.action] ?? input.action ?? '';
+      const amount = input.qty ? ` ${input.qty}` : input.price ? ` ${input.price}` : '';
+      return ja ? `売買の練習: ${action}${amount}` : `Practice: ${action}${amount}`;
     }
     default:
       return name;

@@ -4,7 +4,9 @@
 
 Kiseki is a canvas charting engine and five embeddable widgets, written as plain ES modules. Candlesticks, lines and raw
 ticks all go through the same machinery, a replay shows the past exactly as it stood, and every chart type, indicator and
-drawing tool in the demo is a plugin you could have written yourself.
+drawing tool in the demo is a plugin you could have written yourself. On top of that replay sit a strategy tester and a
+practice account, so a trading idea can be typed as a formula, tested on the past and traded by hand, all without a way
+to peek at what came next.
 
 **[Open the live demo](https://frost-study.github.io/kiseki/)** ·
 [Widget gallery](https://frost-study.github.io/kiseki/widgets.html) ·
@@ -15,8 +17,8 @@ drawing tool in the demo is a plugin you could have written yourself.
 
 ## Try it in one paste
 
-Save this as an HTML file and open it. It is the whole chart above: timeframes, chart types, indicators, drawing tools and
-replay, running on synthetic data.
+Save this as an HTML file and open it. It is the whole chart above: timeframes, chart types, indicators, drawing tools,
+replay and the strategy tester, running on synthetic data.
 
 ```html
 <script type="module" src="https://frost-study.github.io/kiseki/dist/kiseki-embed.js"></script>
@@ -63,7 +65,7 @@ uPlot loads and updates a plain line faster. The method, the 95th percentiles an
 
 `package.json` lists no dependencies and no devDependencies. The source runs in the browser as it is, so any static file
 server can host it. The dev server, the test runner, the bundler and the screenshot tool need only Node. When you want a
-single file, `npm run build` writes one for the widgets and one for the engine (about 130 kB gzipped, not minified, so it
+single file, `npm run build` writes one for the widgets and one for the engine (about 200 kB gzipped, not minified, so it
 still reads like the source).
 
 ### A replay that never looks ahead
@@ -71,7 +73,54 @@ still reads like the source).
 Pick a moment and the chart ends there. Play on tick by tick at any speed, or step bar by bar, forward and back. The
 forming bar has the open, high, low, close and volume it had at that moment, not the ones it ended with, and your own
 trades appear when they happened. The tests check that seeking and stepping give the same bars and that nothing leaks
-from the future, so the same engine can drive a backtest.
+from the future, and the same engine drives the backtests below.
+
+### Type an indicator, test a rule
+
+![The strategy tester: a rule's trades on the chart, the equity below, the statistics and every trade](docs/tester.png)
+
+An indicator can be a line of text: `ema(close, 20) - ema(close, 50)`, or `close > highest(high, 20)[1]` to shade the
+bars where a condition holds. So can a trading rule. Press **Strategy**, write when to go long and when to leave, give
+it a stop of two ATRs, and the rule is played over the whole past: every trade lands on the chart, the equity runs in a
+pane of its own, and the table under it lists what each trade made.
+
+What makes the numbers worth reading is where the fills come from. The strategy is shown a bar only once that bar has
+closed, and its orders fill on the prices that came after, taken from the finest data there is: tick by tick where
+there are ticks, so a stop and a target inside one bar are hit in the order they really were. A formula has no way to
+reach a later bar (`close[-1]` is an error, not a feature), and the tests run strategies on data cut short at random
+moments to check that nothing that happened up to a moment depends on what came after it.
+
+The formula language is parsed by hand and never run as code, so a formula can come from a shared link, a saved layout
+or an AI without being trusted. Strategies can also be written in JavaScript and registered like any other plugin:
+
+```js
+import { strategies, runBacktest } from './src/index.js';
+
+strategies.register({
+  id: 'inside-bar',
+  name: 'Inside bar',
+  inputs: { stop: { type: 'float', label: 'Stop (%)', default: 2 } },
+  onBar(ctx) {                                    // once a bar has closed; nothing after it exists yet
+    const { high, low } = ctx.data;
+    const i = ctx.i;
+    if (i < 1 || ctx.position.qty) return;
+    const inside = high[i] < high[i - 1] && low[i] > low[i - 1];
+    if (inside) ctx.buy({ attach: { stop: { percent: ctx.inputs.stop }, target: { percent: 2 * ctx.inputs.stop } } });
+  },
+});
+
+const result = runBacktest({ sources: [ticks], timeframe: '15m', strategy: 'inside-bar', commission: 0.0005 });
+result.stats.profitFactor;  result.trades;  result.equity;
+```
+
+### Practise on the past
+
+![Trading practice on a replay: the position, its stop and its target as lines on the chart](docs/practice.png)
+
+Start a replay, switch on **Practice**, and buy and sell against a simulated account while the past plays forward. An
+order fills on the first price after you gave it, never on one you had already seen. The stop and the target are lines
+you can drag. Step the replay back and the trades made after that moment are taken back with it, so a decision can be
+tried again without knowing how it ended. When you leave, the same report as the tester's shows how the session went.
 
 ### Widgets that behave on someone else's page
 
@@ -131,8 +180,9 @@ as bubbles on top. Both stay exact in a replay: nothing from after the cursor sh
 
 On your own machine the demo has a Claude panel beside the chart. Ask in plain words: "switch to 4h and add Bollinger
 Bands and MACD", "draw lines at the swing highs and lows of the last two weeks", "is the buying or the selling stronger in
-this bar?". Claude reads the bars, the indicators and the order flow, works the chart the way you would, and looks at a
-picture of it to check its work, while you watch. It runs through [Claude Code](https://code.claude.com), on your Claude
+this bar?", "test buying a break of the 20-bar high with a 2 ATR stop". Claude reads the bars, the indicators and the
+order flow, works the chart the way you would, writes formulas and runs backtests, and looks at a picture of the chart
+to check its work, while you watch. It runs through [Claude Code](https://code.claude.com), on your Claude
 plan or with an API key, and it has no tools but the chart's. See [Asking Claude from the chart](docs/assistant.md).
 
 ## What is in the box
@@ -140,8 +190,13 @@ plan or with an API key, and it has no tools but the chart's. See [Asking Claude
 - **12 chart types**: candlestick, hollow candles, Heikin-Ashi, bars, high–low range, line, step line, area, baseline, columns,
   footprint, liquidity heatmap
 - **16 timeframes**: raw ticks, tick bars, seconds, and 1 minute to monthly
-- **16 indicators**: SMA, EMA, WMA, Bollinger Bands, VWAP, Ichimoku, Parabolic SAR, RSI, MACD, Stochastic, ATR, OBV,
-  volume, volume profile, volume bubbles and a volume heatmap
+- **17 indicators**: SMA, EMA, WMA, Bollinger Bands, VWAP, Ichimoku, Parabolic SAR, RSI, MACD, Stochastic, ATR, OBV,
+  volume, volume profile, volume bubbles, a volume heatmap, and a formula of your own
+- **Formulas**: a small expression language with 38 functions for indicators, conditions and trading rules, checked as
+  you type and never run as code
+- **Strategy tester**: rules written as formulas or strategies written in JavaScript, filled on the finest data, with
+  commission, slippage, stops and targets, statistics, an equity curve and every trade on the chart
+- **Trading practice** on a replay, against a simulated account
 - **9 drawing tools** with undo and redo: trend line, ray, extended line, horizontal and vertical lines, rectangle,
   parallel channel, Fibonacci retracement, measure
 - **Order flow**: trades with their side and the order book over time, behind the footprint and the liquidity heatmap
@@ -211,15 +266,18 @@ The [specification](docs/specification.md) covers everything in detail:
 |---|---|
 | [Embedding in a web page](docs/specification.md#embedding-in-a-web-page) | The five widgets, their attributes, linking, iframes, the single-file build and the types |
 | [Using the engine directly](docs/specification.md#using-the-engine-directly) | `Chart`, replay, history on demand, comparison, time zones, trade markers, price lines, markers, order flow |
+| [Formulas](docs/specification.md#formulas) | The expression language: syntax, the series and functions, how it is kept safe |
+| [Backtesting](docs/specification.md#backtesting) | The broker's fill rules, strategies, rules as formulas, the statistics, trading practice on a replay |
 | [Figures](docs/specification.md#figures) | Sparklines, composed plots, donuts and treemaps |
-| [Extending](docs/specification.md#extending) | Indicators, chart types, drawing tools, translations, data feeds |
+| [Extending](docs/specification.md#extending) | Indicators, chart types, drawing tools, strategies, translations, data feeds |
 | [Built for millions of points](docs/specification.md#built-for-millions-of-points) | How it stays fast, the benchmark and the comparison with other libraries |
 | [Design](docs/specification.md#design) | The "paper and ink" look and the reasons behind the colors |
 | [Controls](docs/specification.md#controls) | Mouse, touch and keyboard |
 | [Project layout](docs/specification.md#project-layout) and [testing](docs/specification.md#testing) | Where things are and how they are checked |
 | [Asking Claude from the chart](docs/assistant.md) | Setting it up with a Claude plan or an API key, what Claude can do on the chart, how it works and how it is kept local |
 
-Working pages are in [examples/](examples/): [plugins](examples/plugins.js), [trade markers](examples/trades.html),
+Working pages are in [examples/](examples/): [plugins](examples/plugins.js), [a backtest in a page](examples/backtest.html),
+[trade markers](examples/trades.html),
 [figures](examples/figures.html), [widgets on a hostile page](examples/embed-host.html) and
 [the single-file build](examples/single-file.html).
 
